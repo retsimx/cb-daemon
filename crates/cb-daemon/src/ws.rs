@@ -174,14 +174,18 @@ struct ClientCountGuard {
 
 impl ClientCountGuard {
     fn acquire(clients: watch::Sender<usize>) -> Self {
-        clients.send_modify(|count| *count += 1);
+        // Saturating: a stray extra decrement (or double-drop) must not wrap
+        // the count to `usize::MAX`, which would report "clients connected"
+        // forever and permanently disarm the idle failsafe.
+        clients.send_modify(|count| *count = count.saturating_add(1));
         Self { clients }
     }
 }
 
 impl Drop for ClientCountGuard {
     fn drop(&mut self) {
-        self.clients.send_modify(|count| *count -= 1);
+        self.clients
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -1323,27 +1327,47 @@ fn idle_deadline(duration: std::time::Duration) -> tokio::time::Instant {
     now.checked_add(duration).unwrap_or(now + MAX_DEADLINE_SPAN)
 }
 
-/// Idle-failsafe state machine: arms immediately when the daemon boots with
-/// zero clients (startup arming — a restart while the network is down must
-/// still fail safe), else on the first >0 → 0 client transition; fires at
-/// `disconnected_at + timeout`, re-fires every `retry_interval` while the
-/// count stays 0, disarms on any reconnect (count > 0).
+/// Floor on the interval between consecutive idle-failsafe fires (across
+/// episodes). Guards against a flapping client (rapid connect/disconnect)
+/// turning the failsafe into a fire/log storm even when
+/// `ws_idle_retry_seconds` is misconfigured to a tiny value.
+const MIN_IDLE_REFIRE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Idle-failsafe state machine (edge-triggered): arms at boot with zero
+/// clients (startup arming — a restart while the network is down must still
+/// fail safe) or on the first >0 → 0 client transition; fires the power-off
+/// write exactly ONCE at `disconnected_at + timeout`, then latches until a
+/// client reconnects. Any reconnect disarms and starts a fresh episode.
+///
+/// Consecutive fires across episodes are rate-limited to at most one per
+/// `retry_interval` (floored at [`MIN_IDLE_REFIRE`]), and a fire is emitted
+/// only when the count is still zero (a reconnect racing the deadline
+/// disarms instead). The previous behavior re-sent the power-off every
+/// `retry_interval` while the count stayed zero; that open loop wrote a WARN
+/// per attempt forever and could fill the log filesystem.
 async fn idle_watchdog_loop(
     state: WsState,
     timeout: std::time::Duration,
     retry_interval: std::time::Duration,
 ) {
+    let min_refire = retry_interval.max(MIN_IDLE_REFIRE);
     let mut clients = state.clients.subscribe();
-    // `None` = disarmed (a client is connected). Armed deadlines are
-    // absolute, so drift-free re-arming is just `now + interval`.
+    // `Some(deadline)` = an idle episode is armed and has not yet fired;
+    // `None` = disarmed (a client is connected, or this episode fired).
+    // Deadlines are absolute instants, so re-arming is drift-free.
     let mut deadline: Option<tokio::time::Instant> = if *clients.borrow_and_update() == 0 {
         // Startup arming: no client ever connected — count is 0 at boot, so
-        // arm from task start. A later >0 → 0 transition re-arms from that
-        // disconnect.
+        // arm from task start. A later >0 → 0 transition starts a new episode.
         Some(idle_deadline(timeout))
     } else {
         None
     };
+    // Set once this idle episode has fired; cleared when a client connects.
+    // This latch is the edge trigger: while the count stays zero the failsafe
+    // must not fire again.
+    let mut fired = false;
+    // Earliest instant the next fire may happen (cross-episode rate limit).
+    let mut next_fire_allowed = tokio::time::Instant::now();
     loop {
         let sleep = async {
             match deadline {
@@ -1358,19 +1382,30 @@ async fn idle_watchdog_loop(
                     return;
                 }
                 if *clients.borrow_and_update() > 0 {
-                    // Any connected client disarms the failsafe.
+                    // Any connected client disarms and starts a fresh episode.
                     deadline = None;
-                } else if deadline.is_none() {
-                    // First >0 → 0 transition: arm at disconnect + timeout.
+                    fired = false;
+                } else if deadline.is_none() && !fired {
+                    // First >0 → 0 transition of a new episode: arm.
                     deadline = Some(idle_deadline(timeout));
                 }
             }
             () = sleep => {
                 // Re-read before firing: a reconnect racing the deadline
                 // (both select branches ready) must disarm, not fire.
-                if *clients.borrow_and_update() == 0 {
-                    fire_idle_power_off(&state).await;
-                    deadline = Some(idle_deadline(retry_interval));
+                if *clients.borrow_and_update() == 0 && !fired {
+                    let now = tokio::time::Instant::now();
+                    if now < next_fire_allowed {
+                        // Cross-episode rate limit: wait, do not fire yet.
+                        deadline = Some(next_fire_allowed);
+                    } else {
+                        // Fire once, then latch: log/queue exactly one
+                        // power-off per idle episode (no per-retry spam).
+                        fire_idle_power_off(&state).await;
+                        fired = true;
+                        next_fire_allowed = now + min_refire;
+                        deadline = None;
+                    }
                 } else {
                     deadline = None;
                 }
@@ -3204,32 +3239,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watchdog_refires_periodically_while_disconnected() {
-        // Watchdog: while the count stays 0, the failsafe re-fires every
-        // retry interval — at least two power-off writes are observed across
-        // two intervals, each with the same preserved reg-05 payload.
+    async fn watchdog_fires_once_per_idle_episode() {
+        // Edge-triggered (regression for the /var/log flood): after the last
+        // client disconnects the failsafe fires a single power-off write. It
+        // must NOT keep re-firing every retry interval while the count stays
+        // zero — that open loop is what emitted a WARN per attempt forever.
         let harness = WatchdogHarness::spawn(
             single_aircon_bank(),
-            std::time::Duration::from_millis(150),
-            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(50),
         );
         harness.connect();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         harness.disconnect();
 
+        let writes = wait_for_power_offs(&harness, 1).await;
+        assert_eq!(writes.len(), 1, "exactly one fire per idle episode");
+        assert_power_off(
+            &{
+                let EngineCmd::WriteRegisters(records) = &writes[0] else {
+                    panic!("expected WriteRegisters");
+                };
+                records[0].0.clone()
+            },
+            UnitId::try_new(0x0_ABCDE).unwrap(),
+            [0x00, 0x01, 0x03, 0x30, 0x00, 0x01, 0x00],
+        );
+
+        // Well past several retry intervals, still exactly one fire.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let writes = spy_writes(&harness.spy).await;
+        assert_eq!(
+            writes.len(),
+            1,
+            "no re-fire while the count stays zero: {writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_reconnect_starts_new_idle_episode() {
+        // Fire-once must not latch permanently: a reconnect starts a fresh
+        // episode, so the next disconnect fires again (a new edge).
+        let harness = WatchdogHarness::spawn(
+            single_aircon_bank(),
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(1),
+        );
+        harness.connect();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        harness.disconnect();
+        wait_for_power_offs(&harness, 1).await;
+
+        harness.connect();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        harness.disconnect();
+
         let writes = wait_for_power_offs(&harness, 2).await;
-        assert_eq!(writes.len(), 2, "expected at least two re-fires");
-        for write in &writes {
-            let EngineCmd::WriteRegisters(records) = write else {
-                panic!("expected WriteRegisters");
-            };
-            assert_eq!(records.len(), 1);
-            assert_power_off(
-                &records[0].0,
-                UnitId::try_new(0x0_ABCDE).unwrap(),
-                [0x00, 0x01, 0x03, 0x30, 0x00, 0x01, 0x00],
-            );
-        }
+        assert_eq!(writes.len(), 2, "a new idle episode must fire again");
+    }
+
+    #[tokio::test]
+    async fn watchdog_zero_retry_interval_does_not_hot_loop() {
+        // Defense in depth: a zero retry interval is reachable through the
+        // test hook (and a future config bug could reach it in production).
+        // The internal refire floor must keep the failsafe from hot-looping
+        // and flooding the log while the count stays zero.
+        let harness = WatchdogHarness::spawn(
+            single_aircon_bank(),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::ZERO,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let writes = spy_writes(&harness.spy).await;
+        assert!(
+            writes.len() <= 1,
+            "zero retry interval must not hot-loop: {} fires",
+            writes.len()
+        );
+    }
+
+    #[test]
+    fn client_count_guard_saturates_without_wrapping() {
+        // Accounting: a decrement below zero must saturate, not wrap to
+        // `usize::MAX` (which would read as "clients connected" forever and
+        // permanently disarm the failsafe).
+        let (tx, rx) = watch::channel::<usize>(0);
+        drop(ClientCountGuard {
+            clients: tx.clone(),
+        });
+        assert_eq!(*rx.borrow(), 0, "decrement below zero must saturate");
+
+        // And a single acquire/decrement cycle round-trips to zero.
+        let guard = ClientCountGuard::acquire(tx);
+        assert_eq!(*rx.borrow(), 1);
+        drop(guard);
+        assert_eq!(*rx.borrow(), 0);
     }
 
     #[tokio::test]

@@ -76,12 +76,12 @@ Canonical example: [`packaging/cb-daemon.example.toml`](packaging/cb-daemon.exam
 | `aoa_chunk_delay_ms` | `1` | Milliseconds between AOA chunks |
 | `tty_baud` | `57600` | Must be a supported termios rate |
 | `ws_idle_timeout_minutes` | `0` | Power-off failsafe disabled by default; N minutes with zero connected WebSocket clients enables it (max 1 year) |
-| `ws_idle_retry_seconds` | `60` | Seconds between power-off retries while still disconnected; ≥ 1 |
+| `ws_idle_retry_seconds` | `60` | Minimum seconds between consecutive failsafe power-off fires across idle episodes (flapping-client rate limit); ≥ 1 |
 | `keepalive_interval_seconds` | `30` | Seconds between daemon-initiated WebSocket pings per connected session; ≥ 1 (max 1 year) |
 | `keepalive_pong_timeout_seconds` | `75` | Seconds of client silence before the session is closed; must be ≥ `keepalive_interval_seconds` (max 1 year) |
 | `snapshot_timeout_seconds` | `15` | Seconds a connecting client waits for the first engine snapshot before receiving `link_down` and being closed; > 0 (max 1 year) |
 
-The WebSocket idle failsafe is open-loop: the daemon transmits the power-off frame but cannot verify the unit obeyed. While no client is connected, the frame is re-sent every `ws_idle_retry_seconds`.
+The WebSocket idle failsafe is edge-triggered: when the last WebSocket client disconnects (or the daemon boots with none), it queues the power-off write **once**, `ws_idle_timeout_minutes` later, and then latches until a client reconnects. A reconnect starts a fresh idle episode. The failsafe is open-loop — the daemon transmits the power-off frame but cannot verify the unit obeyed — so a fresh episode re-arms on the next disconnect; consecutive fires across episodes are rate-limited to at most one per `ws_idle_retry_seconds` (floored at 1 s). This replaces the previous behavior, which re-sent the frame (and logged a warning) every retry interval for as long as no client was connected, an unbounded open loop that could fill the log filesystem.
 
 > **Development note:** with the default mock backend, an unattended daemon run with no client connected never powers off — the idle failsafe is opt-in. Set `ws_idle_timeout_minutes` to a positive value to arm it.
 

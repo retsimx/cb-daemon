@@ -36,7 +36,8 @@ tty_baud = 57600
 # connected WS clients to enable powering off all aircon units.
 # ws_idle_timeout_minutes = 0
 
-# Seconds between power-off retries while still disconnected (>= 1)
+# Minimum seconds between consecutive failsafe power-off fires across idle
+# episodes (flapping-client rate limit). The failsafe fires once per episode.
 # ws_idle_retry_seconds = 60
 
 # WebSocket keepalive: daemon-initiated pings every interval seconds; sessions

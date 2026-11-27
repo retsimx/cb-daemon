@@ -37,7 +37,8 @@ pub(crate) const DEFAULT_LOG_LEVEL: &str = "info";
 /// clients.
 pub(crate) const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::ZERO;
 
-/// Default interval between repeated idle-failsafe power-off writes.
+/// Default minimum interval between consecutive idle-failsafe power-off
+/// writes (cross-episode rate limit).
 pub(crate) const DEFAULT_WS_IDLE_RETRY_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Upper bound on the idle failsafe timeout (1 year): beyond this the
@@ -121,7 +122,9 @@ pub struct Config {
     /// Idle failsafe: power off AIRCON units after this long with zero
     /// connected WebSocket clients (`0` = failsafe disabled).
     pub ws_idle_timeout: Duration,
-    /// Idle failsafe retry interval between repeated power-off writes (≥ 1 s).
+    /// Minimum interval between consecutive idle-failsafe power-off writes
+    /// across idle episodes (≥ 1 s). The failsafe fires once per episode; this
+    /// only rate-limits a flapping client from causing a fire/log storm.
     pub ws_idle_retry_interval: Duration,
     /// Daemon-initiated WebSocket keepalive ping interval (≥ 1 s).
     pub keepalive_interval: Duration,
@@ -179,7 +182,7 @@ pub struct FileConfig {
     pub tty_baud: Option<u32>,
     /// Idle failsafe timeout in minutes (`0` disables).
     pub ws_idle_timeout_minutes: Option<u64>,
-    /// Idle failsafe retry interval in seconds.
+    /// Idle failsafe minimum interval between fires (seconds).
     pub ws_idle_retry_seconds: Option<u64>,
     /// Keepalive ping interval in seconds.
     pub keepalive_interval_seconds: Option<u64>,
@@ -233,7 +236,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub ws_idle_timeout_minutes: Option<u64>,
 
-    /// Idle failsafe retry interval in seconds.
+    /// Idle failsafe minimum interval between fires (seconds).
     #[arg(long)]
     pub ws_idle_retry_seconds: Option<u64>,
 
