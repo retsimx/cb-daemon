@@ -8,6 +8,9 @@
 mod app;
 mod config;
 mod mock_feeder;
+mod pairings;
+mod recovery;
+mod recovery_task;
 mod ws;
 
 pub use app::{
@@ -17,5 +20,6 @@ pub use config::{
     Backend, CliArgs, Config, EnvOverrides, FileConfig, build_env_filter, init_tracing,
     load_config, load_config_from, resolve_config_path,
 };
-pub use mock_feeder::{FeederSpec, WireEntry};
+pub use mock_feeder::{FeederSpec, SimCb, WireEntry};
+pub use recovery_task::RecoveryTiming;
 pub use ws::SessionTimeouts;

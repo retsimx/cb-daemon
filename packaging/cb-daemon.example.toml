@@ -48,3 +48,10 @@ tty_baud = 57600
 # Seconds a connecting client waits for the first engine snapshot before
 # receiving a link_down status and being closed (engine-down connect).
 # snapshot_timeout_seconds = 15
+
+# Sensor-pairing recovery: save pairings and restore them if the CB loses
+# them. Off by default, see README.md. The path must survive a reboot.
+# sensor_recovery_enabled = false
+# sensor_recovery_path = "/var/lib/cb-daemon/sensor-pairings.json"
+# sensor_recovery_max_attempts = 3
+# sensor_recovery_retry_seconds = 180

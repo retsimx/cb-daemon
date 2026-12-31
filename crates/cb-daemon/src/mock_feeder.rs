@@ -10,6 +10,10 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
+mod sim_cb;
+pub use sim_cb::SimCb;
+use sim_cb::cb_loop;
+
 /// Wire payloads mirrored from `aa-engine` (crate-private there).
 const DIRTY_RESET_SET_CAN: &[u8] = b"setCAN 0701000000600000000000000";
 const DUMP_SET_CAN: &[u8] = b"setCAN 0801000000600000000000000 0801000000236000000000000";
@@ -36,9 +40,19 @@ pub struct FeederSpec {
     stop_after_dump: bool,
     corrupt_next_getcan: bool,
     scripted_nack_after_write: bool,
+    cb: Option<SimCb>,
 }
 
 impl FeederSpec {
+    /// Simulate zones and sensors as well. The test keeps a clone of `cb` to
+    /// change it while the daemon runs. [`Self::stop_after_dump`] has no effect
+    /// with this, use [`SimCb::set_silent`].
+    #[must_use]
+    pub fn with_cb(mut self, cb: SimCb) -> Self {
+        self.cb = Some(cb);
+        self
+    }
+
     /// Omit the 07/reg-05 sample from every getCAN the feeder produces
     /// (dirty-reset reply, dump reply, flush full-set reply); the 08/reg-06
     /// sample is kept, so the engine's register bank never sees reg 05.
@@ -110,6 +124,9 @@ impl FeederSpec {
             out.push(sample_record());
         }
         out.push(sample_record_08());
+        if let Some(cb) = &self.cb {
+            out.extend(cb.report());
+        }
         out
     }
 }
@@ -330,6 +347,10 @@ async fn take_written(mock: &Arc<Mutex<MockLink>>) -> Vec<u8> {
 /// With [`FeederSpec::stop_after_dump`], return right after the dump: the bus
 /// goes silent while the engine stays alive (the D-12 silent-bus repro).
 pub(crate) async fn run_feeder(mock: Arc<Mutex<MockLink>>, notify: Arc<Notify>, spec: FeederSpec) {
+    if let Some(cb) = spec.cb.clone() {
+        cb_loop(mock, notify, spec, cb).await;
+        return;
+    }
     if !feeder_negotiate(&mock, &notify).await {
         return;
     }
