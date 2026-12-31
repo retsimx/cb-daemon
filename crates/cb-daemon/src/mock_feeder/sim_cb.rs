@@ -20,7 +20,8 @@ use super::{
 /// The zones and sensors of a simulated CB, for [`FeederSpec::with_cb`].
 ///
 /// Clones share state. A zone with a reporting sensor reads RF, 21.5 C and has
-/// a signal. Without one it reads no sensor, 0.0 C and zero signal.
+/// a signal (unless it's [`SimCb::flat`]). Without one it reads no sensor,
+/// 0.0 C and zero signal.
 #[derive(Clone)]
 pub struct SimCb(Arc<std::sync::Mutex<CbState>>);
 
@@ -291,7 +292,8 @@ pub(super) async fn cb_loop(
             let Some(mut records) = parse_set_can_records(&encoded(&payload)) else {
                 continue;
             };
-            // The real CB never reports pairings, so these aren't echoed.
+            // None of the registers we've decoded report which sensor is in
+            // which zone, so these aren't echoed.
             records.retain(|rec| {
                 let pairing = rec.unit_type == UnitType::AIRCON
                     && rec.unit_id == FEEDER_UNIT_ID

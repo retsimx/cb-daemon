@@ -103,15 +103,15 @@ The WebSocket idle failsafe is edge-triggered: when the last WebSocket client di
 
 ## Sensor-pairing recovery
 
-The CB this was written for forgets all of its sensor pairings when it loses power. With `sensor_recovery_enabled = true` (off by default), cb-daemon saves the pairings and writes them back.
+The CB this was written for has lost all of its sensor pairings after losing power. With `sensor_recovery_enabled = true` (off by default), cb-daemon saves the pairings and writes them back.
 
 It learns a pairing when a client writes register `12` (the one that pairs a sensor to a zone), so it doesn't know about sensors you've already paired. After turning it on, pair each sensor again from your client. To remove a saved pairing, write sensor ID `000000` to that zone.
 
 ### When it restores
 
-*Every* saved zone has to show no sensor, 0.0 °C and zero signal for 30 s. If a pairing was written recently, the first attempt also waits until `sensor_recovery_retry_seconds` after that write. Later attempts are at least that far apart too, and skip any zones that are already working. The daemon doesn't remember the last write across a restart, so it won't wait for one from before that.
+*Every* saved zone has to show no sensor, 0.0 °C and zero signal for 30 s. If a pairing was written recently, the first attempt also waits until `sensor_recovery_retry_seconds` after that write. Later attempts are at least that far apart too, and skip any zones that are already working. The daemon doesn't remember the last write across a restart, so a write from before a restart doesn't delay anything.
 
-If you pair a zone by hand and it starts working before the 30 s are up, the other zones aren't restored. After the 30 s, pairing a zone by hand delays the others but doesn't stop the recovery, unless it has already given up.
+If you pair a zone by hand and it starts working before the 30 s are up, the other zones aren't restored. After the 30 s, pairing a zone by hand delays the others but doesn't stop the recovery. Once it has given up, pairing a zone by hand won't bring the others back.
 
 After `sensor_recovery_max_attempts` attempts it logs the zones that are still missing and gives up. It only tries again if every saved zone is lost and one of these has happened since the last attempt began:
 
@@ -132,7 +132,7 @@ The CB can also restart while the Pi stays up. To catch that, the daemon redoes 
 
 ### The pairing file
 
-`sensor_recovery_path` has to survive a reboot, so check that `/var/lib` does and don't use the Pi's RAM-backed `/var/log`. On Android (Magisk), use something like `/data/adb/cb-daemon/sensor-pairings.json`.
+The file at `sensor_recovery_path` has to survive a reboot, so check that `/var/lib` does and don't use the Pi's RAM-backed `/var/log`. On Android (Magisk), use something like `/data/adb/cb-daemon/sensor-pairings.json`.
 
 - A corrupt or unreadable file is renamed with a `.corrupt-N` suffix and the daemon starts with no saved pairings, so you'll need to pair the sensors again.
 - If that rename fails, or the path isn't a regular file (a directory or symlink, for example), it's left alone and nothing is saved.
@@ -141,7 +141,7 @@ The CB can also restart while the Pi stays up. To catch that, the daemon redoes 
 
 ### Turning it off or rolling back
 
-Older builds won't start with the new config keys or CLI flags, so remove them (even `sensor_recovery_enabled = false`) or restore the old config. They silently ignore the `CB_DAEMON_SENSOR_RECOVERY_*` variables.
+Older builds won't start with the new config keys or CLI flags, so remove them (even `sensor_recovery_enabled = false`) or restore the old config. Older builds silently ignore the `CB_DAEMON_SENSOR_RECOVERY_*` variables.
 
 Pairings you change while recovery is off, or on an older build, aren't saved. If you turn it back on later, delete the pairing file first and pair every sensor again. Otherwise an old sensor could be restored.
 

@@ -132,10 +132,11 @@ impl Session {
         self.state = State::WaitPing;
         self.can_in_use = false;
         self.crc_ok = true;
-        // Nothing can be sent while the CB is silent, so these pile up and
-        // would all go out in one frame. The new dump asks for the registers
-        // again, recovery sends missing pairings again, and the dump queues
-        // its own JZ18 replies.
+        // Nothing can be sent while the CB is silent, so pairing writes and
+        // register requests pile up and would all go out in one frame. JZ18
+        // replies can build up over unfinished handshakes. The new dump asks
+        // for the registers again and queues its own JZ18 replies, and a later
+        // recovery attempt can send missing pairings again.
         self.write_queue.retain(|(record, msg_id)| {
             msg_id.is_some()
                 || match record.reg.get() {

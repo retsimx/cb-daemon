@@ -129,7 +129,8 @@ struct FileEntry {
 #[derive(Debug)]
 pub(crate) struct PairingFile {
     /// `None` if the path must never be written: it isn't a regular file, or a
-    /// bad file there couldn't be moved aside.
+    /// bad file there couldn't be moved aside or was left because the caller
+    /// stopped waiting.
     path: Option<PathBuf>,
     /// The list last loaded or saved. `None` after a failed save.
     saved: Option<Pairings>,
@@ -179,7 +180,7 @@ impl PairingFile {
                             path = %path.display(),
                             %err,
                             %rename_err,
-                            "bad sensor pairing file can't be moved aside, pairings won't be saved"
+                            "can't read the sensor pairing file or move it aside, pairings won't be saved"
                         );
                     }
                 }
@@ -228,7 +229,7 @@ fn read(path: &Path) -> io::Result<Option<Pairings>> {
         Err(_) if !found.is_file() => return Ok(None),
         Err(err) => return Err(err),
     };
-    // Checked before reading, a device such as /dev/zero never ends.
+    // Checked before reading, since a device such as /dev/zero never ends.
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
@@ -727,7 +728,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_directory_is_left_alone() {
-        // It could be anything, such as a path cut short at /var/lib.
+        // The directory could be anything, such as /var/lib from a path cut
+        // short.
         let dir = TempDir::new();
         let other = dir.file().join("other-service");
         fs::create_dir_all(&other).unwrap();
@@ -742,8 +744,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_socket_is_left_alone() {
-        // It can't be opened, unlike a directory. A device would be a closer
-        // match, but a broken check run as root could then harm a real one.
+        // A socket can't be opened (a directory can). A device would be nearer
+        // a real mistake, but a broken check run as root could then harm the
+        // machine's own.
         let dir = TempDir::new();
         // A socket's whole path has to be under 108 bytes, so keep it short.
         let path = dir.0.join("s");

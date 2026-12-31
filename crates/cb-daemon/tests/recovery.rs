@@ -1,8 +1,8 @@
 //! Sensor-pairing recovery, end to end against the simulated CB.
 //!
-//! The unit and sensor IDs are made up. The daemon runs with short limits, but
-//! the engine's silence and unfinished limits stay well above the 200 ms the
-//! simulated CB can take to reply.
+//! The unit and sensor IDs are made up. The daemon runs with short limits. The
+//! simulated CB can wait 200 ms for a reply between Pings, so by default the
+//! engine's silence and unfinished limits are well above that.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -620,7 +620,8 @@ async fn a_silence_in_the_middle_of_a_round_does_not_pile_up() {
     stop(handle).await;
 }
 
-/// HA numbers its messages from `req-1` again each time it reconnects.
+/// Home Assistant's client numbers its messages from `req-1` again each time it
+/// reconnects.
 #[tokio::test]
 async fn reused_msg_ids_keep_the_newest_pairing() {
     let dir = TempDir::new();
@@ -672,8 +673,8 @@ async fn an_unanswered_check_redoes_the_handshake_once_then_restores() {
     let all = pairs(3);
     preload(&dir, &all);
     let cb = sim(3, &all);
-    // Restoring has to finish before the next check, or a zone coming back
-    // counts as an answer.
+    // Restoring has to finish before the next check, or the zones coming
+    // back count as an answer.
     let timing = RecoveryTiming {
         check_every: Duration::from_secs(3),
         check_timeout: Duration::from_secs(1),

@@ -253,7 +253,7 @@ impl Recovery {
                 info!("sensor loss cleared, nothing to restore");
                 self.phase = Phase::Watching;
             }
-            // Not synced or not reported yet. It hasn't cleared, but the time
+            // Not synced, or a zone is unknown. It hasn't cleared, but the time
             // starts again.
             Phase::Confirming { since } if !all_lost => *since = None,
             Phase::Confirming { since } => {
@@ -309,8 +309,8 @@ impl Recovery {
         let any_working = missing.len() < saved.len();
         *worked |= any_working;
 
-        // A dump since this attempt began and everything lost: the CB has
-        // forgotten what was sent. Start the attempt over and don't count it.
+        // A dump since this attempt began and everything lost: the CB may
+        // have forgotten what was sent. Start the attempt over and don't count it.
         if dumps.is_some_and(|began| began != inputs.dumps) && inputs.readings.all_lost(saved) {
             *attempt -= 1;
             *dumps = None;
@@ -373,7 +373,7 @@ fn take_next(unsent: &mut Vec<ZoneKey>, inputs: Inputs<'_>) -> Option<Pairing> {
     Some(pairing)
 }
 
-/// The register check. It catches a CB that restarted without going quiet.
+/// The register check. It's meant to catch a CB that restarted unnoticed.
 #[derive(Debug, Default)]
 struct Check {
     /// The dump counter at the last step.
@@ -426,13 +426,13 @@ impl Check {
                 1 => {
                     warn!(
                         zones = names(&silent),
-                        "the CB didn't answer a register check, redoing the handshake"
+                        "register check got no answer for some saved zones, redoing the handshake"
                     );
                     return Some(Action::RedoHandshake);
                 }
                 2 => warn!(
                     zones = names(&silent),
-                    "register check unanswered again, no more handshakes until one is answered"
+                    "register check unanswered again, checks won't redo the handshake until one is answered"
                 ),
                 _ => {}
             }
@@ -460,7 +460,7 @@ mod tests {
     const RESTORED: &str = "every saved zone has its sensor back";
     const GAVE_UP: &str = "sensor recovery gave up";
     const STOPPED: &str = "sensor recovery stopped";
-    const MISSED: &str = "didn't answer a register check";
+    const MISSED: &str = "register check got no answer";
     const MISSED_AGAIN: &str = "register check unanswered again";
     const ANSWERING: &str = "answering register checks again";
 
@@ -666,14 +666,14 @@ mod tests {
             }
         }
 
-        /// HA queues a pairing write. A blank sensor clears the zone.
-        fn ha_queue(&mut self, write: Pairing) {
+        /// A client queues a pairing write. A blank sensor clears the zone.
+        fn client_queue(&mut self, write: Pairing) {
             self.waiting.push(write);
             self.last_write = Some(self.now());
         }
 
-        /// HA's queued writes go out, to the CB and the saved list.
-        fn ha_flush(&mut self) {
+        /// Clients' queued writes go out, to the CB and the saved list.
+        fn client_flush(&mut self) {
             for write in std::mem::take(&mut self.waiting) {
                 self.pairings.apply(write);
                 let sensor = (write.sensor_uid != [0; 3]).then_some(write.sensor_uid);
@@ -681,9 +681,9 @@ mod tests {
             }
         }
 
-        fn ha_write(&mut self, write: Pairing) {
-            self.ha_queue(write);
-            self.ha_flush();
+        fn client_write(&mut self, write: Pairing) {
+            self.client_queue(write);
+            self.client_flush();
         }
 
         /// One second later: the CB reports, then recovery steps.
@@ -939,10 +939,10 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_the_retry_interval_after_an_ha_write() {
+    fn waits_for_the_retry_interval_after_a_client_write() {
         let mut rig = Rig::new(&three());
         rig.run(10);
-        rig.ha_write(pairing(1, D));
+        rig.client_write(pairing(1, D));
         rig.lose_pairings();
         rig.run(600);
         assert_eq!(rig.writes(), [(190, 1), (191, 2), (192, 3)]);
@@ -1093,13 +1093,13 @@ mod tests {
     fn a_zone_paired_by_hand_during_the_wait_leaves_the_round_running() {
         let mut rig = Rig::new(&three());
         rig.run(10);
-        rig.ha_write(pairing(1, A));
+        rig.client_write(pairing(1, A));
         rig.lose_pairings();
         // Confirmed by 41, the first attempt waits until 190.
         rig.run_to(60);
         assert_eq!(rig.writes(), []);
         let log = logged(|| {
-            rig.ha_write(pairing(1, A));
+            rig.client_write(pairing(1, A));
             rig.run(600);
         });
         // The wait starts again from the write at 60.
@@ -1289,7 +1289,7 @@ mod tests {
         rig.lose_pairings();
         let log = logged(|| {
             assert_eq!(rig.next_write(), pairing(1, A));
-            rig.ha_write(pairing(2, D));
+            rig.client_write(pairing(2, D));
             assert_eq!(rig.next_write(), pairing(2, D));
             assert_eq!(rig.next_write(), pairing(3, C));
             rig.dead.clear();
@@ -1317,7 +1317,7 @@ mod tests {
         rig.dead.extend([A, B, C]);
         rig.lose_pairings();
         rig.next_write();
-        rig.ha_write(pairing(2, [0; 3]));
+        rig.client_write(pairing(2, [0; 3]));
         let log = logged(|| rig.run(DAY));
         let zones: Vec<u8> = rig.writes().iter().map(|w| w.1).collect();
         assert_eq!(zones, [1, 3, 1, 3, 1, 3]);
@@ -1329,7 +1329,7 @@ mod tests {
         let mut rig = Rig::new(&three());
         rig.lose_pairings();
         assert_eq!(rig.next_write(), pairing(1, A));
-        rig.ha_write(pairing(2, [0; 3]));
+        rig.client_write(pairing(2, [0; 3]));
         assert_eq!(rig.next_write(), pairing(3, C));
         let log = logged(|| rig.run(600));
         assert_eq!(rig.writes().len(), 2);
@@ -1341,10 +1341,11 @@ mod tests {
         let mut rig = Rig::new(&three());
         rig.lose_pairings();
         assert_eq!(rig.next_write(), pairing(1, A));
-        // Zone 2's sensor moves to a new zone 4 before it has been sent.
+        // Zone 2's sensor moves to a new zone 4. In this first case zone 2 has
+        // just been sent, in the second it hasn't been yet.
         rig.zones.push(((unit(), 4), None));
         rig.run(1);
-        rig.ha_write(pairing(4, B));
+        rig.client_write(pairing(4, B));
         rig.run(600);
         let zones: Vec<u8> = rig.writes().iter().map(|w| w.1).collect();
         assert_eq!(zones, [1, 2, 3]);
@@ -1355,7 +1356,7 @@ mod tests {
         rig.dump();
         rig.lose_pairings();
         assert_eq!(rig.next_write(), pairing(1, A));
-        rig.ha_write(pairing(4, B));
+        rig.client_write(pairing(4, B));
         assert_eq!(rig.next_write(), pairing(3, C));
         rig.run(600);
         assert_eq!(rig.writes().len(), 2);
@@ -1372,11 +1373,11 @@ mod tests {
         assert_eq!(rig.writes(), [(31, 1), (32, 2), (33, 3)]);
 
         // Change zone 1, remove zone 2 and move zone 3's sensor to zone 4.
-        rig.ha_write(pairing(1, D));
-        rig.ha_write(pairing(2, [0; 3]));
-        rig.ha_write(pairing(4, C));
+        rig.client_write(pairing(1, D));
+        rig.client_write(pairing(2, [0; 3]));
+        rig.client_write(pairing(4, C));
         rig.run(200);
-        // The wait starts again from HA's write at 100.
+        // The wait starts again from the client's write at 100.
         assert_eq!(rig.writes()[3..], [(280, 1), (281, 4)]);
         let sent: Vec<Action> = rig.actions.iter().skip(3).map(|a| a.1).collect();
         assert_eq!(
@@ -1386,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_ha_write_holds_its_zone_and_its_sensor() {
+    fn a_waiting_client_write_holds_its_zone_and_its_sensor() {
         let mut rig = Rig::new(&three());
         rig.zones.push(((unit(), 4), None));
         rig.dump();
@@ -1394,16 +1395,16 @@ mod tests {
             rig.lose_pairings();
             rig.run(20);
             // Zone 1 gets a new sensor, and zone 2's sensor moves to zone 4.
-            rig.ha_queue(pairing(1, D));
-            rig.ha_queue(pairing(4, B));
+            rig.client_queue(pairing(1, D));
+            rig.client_queue(pairing(4, B));
             rig.run(400);
             // Only zone 3 is free. The attempt isn't judged while zones are held.
             assert_eq!(rig.writes(), [(200, 3)]);
 
-            rig.ha_flush();
+            rig.client_flush();
             rig.last_write = Some(rig.now());
             rig.run(2);
-            // The CB took HA's writes, so there's nothing left to send.
+            // The CB took the client's writes, so there's nothing left to send.
             assert_eq!(rig.writes().len(), 1);
         });
         line(&log, ATTEMPT);
@@ -1411,15 +1412,15 @@ mod tests {
     }
 
     #[test]
-    fn a_held_zone_is_sent_once_the_ha_write_has_gone() {
+    fn a_held_zone_is_sent_once_the_client_write_has_gone() {
         let mut rig = Rig::new(&[pairing(1, A), pairing(2, B)]);
         rig.lose_pairings();
         rig.run(20);
-        rig.ha_queue(pairing(1, D));
+        rig.client_queue(pairing(1, D));
         rig.run(300);
         assert_eq!(rig.writes(), [(200, 2)]);
         // It goes out but the CB hasn't taken it in.
-        rig.ha_flush();
+        rig.client_flush();
         rig.set_sensor((unit(), 1), None);
         assert_eq!(rig.next_write(), pairing(1, D));
     }
@@ -1430,8 +1431,8 @@ mod tests {
         rig.lose_pairings();
         rig.next_write();
         let log = logged(|| {
-            rig.ha_write(pairing(1, [0; 3]));
-            rig.ha_write(pairing(2, [0; 3]));
+            rig.client_write(pairing(1, [0; 3]));
+            rig.client_write(pairing(2, [0; 3]));
             rig.run(DAY);
         });
         assert_eq!(rig.writes().len(), 1);

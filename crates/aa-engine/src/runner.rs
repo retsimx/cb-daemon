@@ -100,7 +100,7 @@ impl<L: Link> CbEngine<L> {
                 if let Some(redo) = &mut self.redo {
                     redo.request("requested by the daemon");
                 } else {
-                    warn!("handshake redo is off; ignoring RedoHandshake");
+                    warn!("handshake redo is off, ignoring RedoHandshake");
                 }
             }
             _ => {}

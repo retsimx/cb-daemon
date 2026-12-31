@@ -106,7 +106,7 @@ struct State {
 }
 
 impl State {
-    /// A client's write has gone out: update the list, then stop holding it.
+    /// A client's write has gone out: stop holding it and update the list.
     fn flushed(&mut self, msg_id: &str) {
         let Some(index) = self.waiting.iter().position(|(id, _)| id == msg_id) else {
             return;
@@ -206,8 +206,8 @@ impl Tracker {
         let mut guard = self.lock();
         let state = &mut *guard;
         let now = Instant::now();
-        // The second half of a register check. A handshake since the first half
-        // asks for everything itself, so then it's dropped.
+        // The second half of a register check. If the session isn't synced, a
+        // handshake or resync is asking for everything itself, so it's dropped.
         let cmd = if std::mem::take(dump_request_due) && state.synced {
             write_cmd(dump_request())
         } else {
@@ -254,8 +254,8 @@ const fn request(unit_type: UnitType, reg: u8, data: [u8; 7]) -> CanRecord {
     }
 }
 
-// The engine's two startup register requests, sent as two frames like at
-// startup.
+// The two register requests the engine makes at startup, in separate frames
+// here too.
 
 fn reset_request() -> Vec<CanRecord> {
     vec![request(UnitType::AIRCON, 0x06, [0; 7])]
@@ -271,8 +271,8 @@ fn dump_request() -> Vec<CanRecord> {
 }
 
 /// The thread that owns the pairing file. It's a plain thread because the
-/// runtime waits for its blocking tasks on exit, so a stuck disk would stop the
-/// daemon from stopping.
+/// runtime waits for its blocking tasks on exit, so a stuck disk would keep
+/// the daemon from exiting.
 struct FileThread {
     lists: std_mpsc::Sender<Pairings>,
     /// Closes when the thread ends.
@@ -299,7 +299,7 @@ impl FileThread {
                         error!(
                             path = %path.display(),
                             %err,
-                            "failed to save sensor pairings, trying again after the next pairing write"
+                            "failed to save sensor pairings, trying again after a client's next pairing write"
                         );
                     }
                 }
@@ -386,7 +386,8 @@ async fn run(
     cmd_tx: mpsc::Sender<EngineCmd>,
     cmd_spy: Option<Arc<tokio::sync::Mutex<Vec<EngineCmd>>>>,
 ) {
-    // The floor keeps a zero tick from spinning.
+    // `interval` panics on a zero period. The floor also stops a tiny tick from
+    // spinning.
     let mut ticks = interval(tick.max(Duration::from_millis(10)));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut dump_request_due = false;
@@ -564,7 +565,7 @@ mod tests {
             tracker.send_next(permit, &mut recovery, due)
         };
 
-        // A handshake since the first half asks for everything itself.
+        // Not synced, so it's dropped.
         let mut due = true;
         assert!(send(&mut due).is_none());
         assert!(!due);

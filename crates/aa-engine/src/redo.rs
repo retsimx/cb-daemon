@@ -17,7 +17,7 @@ const UNFINISHED: &str = "handshake or dump not finished";
 /// Limits for [`crate::CbEngine::with_handshake_redo`].
 #[derive(Debug, Clone, Copy)]
 pub struct HandshakeRedo {
-    /// Data after this long without any redoes the handshake.
+    /// If data arrives after this long with none, redo the handshake.
     pub silence: Duration,
     /// A handshake or dump still unfinished after this long starts again.
     pub unfinished: Duration,
@@ -39,7 +39,7 @@ impl Default for HandshakeRedo {
 pub(crate) struct Redo {
     limits: HandshakeRedo,
     last_rx: Option<Instant>,
-    /// First Ping answered since the session was last in sync.
+    /// First Ping since the session was last in sync, or the last redo.
     waiting_since: Option<Instant>,
     last_start: Option<Instant>,
     /// Why a redo was asked for, until one starts.
