@@ -23,6 +23,9 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::pairings::Pairing;
+use crate::recovery_task::Tracker;
+
 /// Held engine snapshot for late WebSocket clients (bank).
 #[derive(Debug, Clone)]
 pub(crate) struct HeldSnapshot {
@@ -94,6 +97,8 @@ pub(crate) struct WsState {
     pub unit_id_hint: Option<UnitId>,
     /// Connected-session counter (idle-failsafe arming signal).
     pub clients: watch::Sender<usize>,
+    /// Sensor recovery's shared state, `None` when recovery is off.
+    pub recovery: Option<Tracker>,
 }
 
 /// Map an engine session-state onto the wire `status` state (1:1, D-8).
@@ -477,8 +482,10 @@ impl PendingReads {
     fn resolve(&mut self, key: ReadKey) -> Vec<String> {
         self.deadlines
             .remove(&key)
-            .map(|entries| entries.into_iter().map(|(msg_id, _)| msg_id).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|(msg_id, _)| msg_id)
+            .collect()
     }
 
     /// Remove and return every `(key, msg_id)` whose deadline has passed.
@@ -1192,16 +1199,38 @@ where
             return Ok(());
         }
     };
+    // A sensor pairing that recovery has to learn.
+    let pairing = Pairing::from_write(&record);
     // Attach the client's msg_id so the engine can attest frame membership:
     // the flush event carries exactly the ids confirmed in the transmitted
     // frame, and only those are acked. Clone BEFORE the record move.
     let cmd = EngineCmd::WriteRegisters(vec![(record, Some(msg.msg_id.clone()))]);
     record_spy(state, &cmd).await;
-    if let Err(err) = state.cmd_tx.send(cmd).await {
-        send_ack(socket, &msg.msg_id, AckStatus::Error, Some(err.to_string())).await?;
+    if let Err(reason) = send_write(state, cmd, &msg.msg_id, pairing).await {
+        send_ack(socket, &msg.msg_id, AckStatus::Error, Some(reason)).await?;
     } else {
         pending.push(msg.msg_id.clone());
     }
+    Ok(())
+}
+
+/// Queue a client's write. With recovery on every write is tracked, and the
+/// tracker's lock can't be held over an await, so wait for room first.
+async fn send_write(
+    state: &WsState,
+    cmd: EngineCmd,
+    msg_id: &str,
+    pairing: Option<Pairing>,
+) -> Result<(), String> {
+    let Some(tracker) = &state.recovery else {
+        return state.cmd_tx.send(cmd).await.map_err(|err| err.to_string());
+    };
+    let permit = state
+        .cmd_tx
+        .reserve()
+        .await
+        .map_err(|err| err.to_string())?;
+    tracker.queue_write(permit, cmd, msg_id.to_owned(), pairing);
     Ok(())
 }
 
@@ -2189,6 +2218,7 @@ mod tests {
             unit_id_hint: None,
             clients: clients_tx,
             timeouts: SessionTimeouts::default(),
+            recovery: None,
         };
         (state, snapshot_tx, status_tx, events_tx)
     }
@@ -2993,6 +3023,7 @@ mod tests {
                 unit_id_hint: None,
                 clients: clients_tx.clone(),
                 timeouts: SessionTimeouts::default(),
+                recovery: None,
             };
             let watchdog = spawn_idle_watchdog(state, timeout, retry_interval);
             Self {

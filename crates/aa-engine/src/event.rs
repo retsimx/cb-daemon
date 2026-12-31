@@ -26,6 +26,9 @@ pub enum EngineCmd {
     },
     /// Re-enter the dump path; emits a fresh [`EngineEvent::Snapshot`] when done.
     ResyncMailbox,
+    /// Redo the full handshake and dump. Only works on an engine built with
+    /// [`crate::CbEngine::with_handshake_redo`], otherwise it logs a warning.
+    RedoHandshake,
     /// Stop the runner and close the link.
     Shutdown,
 }
@@ -59,9 +62,13 @@ pub enum EngineEvent {
     ///
     /// `can_records` are the CB dump's opaque 25-char hex records for `MyAir5`
     /// `rawCan` (USB parity).
+    ///
+    /// `dump_records` are the records the CB sent in this dump, including its
+    /// reply to the dirty reset. `bank` can also hold older values.
     Snapshot {
         bank: RegisterBank,
         can_records: Option<Vec<String>>,
+        dump_records: Vec<CanRecord>,
     },
     /// Incremental register updates from a steady-state `getCAN`.
     RegistersChanged { records: Vec<CanRecord> },

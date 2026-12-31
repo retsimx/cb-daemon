@@ -6,19 +6,30 @@ use tokio::sync::mpsc;
 use tracing::{trace, warn};
 
 use crate::event::{EngineCmd, EngineEvent, SessionState};
+use crate::redo::{HandshakeRedo, Redo};
 use crate::session::Session;
 use crate::wire::is_ping;
 
 /// Async engine that drives a [`Link`] through a sync [`Session`].
 pub struct CbEngine<L: Link> {
     link: L,
+    /// `None` unless [`CbEngine::with_handshake_redo`] was used.
+    redo: Option<Redo>,
 }
 
 impl<L: Link> CbEngine<L> {
     /// Wrap an open link. Session state starts at Init.
     #[must_use]
     pub const fn new(link: L) -> Self {
-        Self { link }
+        Self { link, redo: None }
+    }
+
+    /// Redo the handshake after silence, on [`EngineCmd::RedoHandshake`], and
+    /// when a handshake or dump doesn't finish.
+    #[must_use]
+    pub const fn with_handshake_redo(mut self, limits: HandshakeRedo) -> Self {
+        self.redo = Some(Redo::new(limits));
+        self
     }
 
     /// Run until [`EngineCmd::Shutdown`], link EOF (`Ok(0)`), or a link I/O error.
@@ -46,7 +57,7 @@ impl<L: Link> CbEngine<L> {
 
             tokio::select! {
                 cmd = cmd_rx.recv() => {
-                    if Self::apply_recv_cmd(&mut session, cmd, &ev_tx).await {
+                    if self.apply_recv_cmd(&mut session, cmd, &ev_tx).await {
                         let _ = self.link.close().await;
                         return;
                     }
@@ -65,6 +76,7 @@ impl<L: Link> CbEngine<L> {
 
     /// Apply a command from `recv`. Returns `true` when the runner should exit.
     async fn apply_recv_cmd(
+        &mut self,
         session: &mut Session,
         cmd: Option<EngineCmd>,
         ev_tx: &mpsc::Sender<EngineEvent>,
@@ -72,13 +84,49 @@ impl<L: Link> CbEngine<L> {
         let Some(cmd) = cmd else {
             return true;
         };
-        if matches!(cmd, EngineCmd::ResyncMailbox) {
-            let _ = ev_tx
-                .send(EngineEvent::SessionState(SessionState::Resyncing))
-                .await;
+        self.apply_cmd(session, cmd, ev_tx).await;
+        session.is_shutdown()
+    }
+
+    async fn apply_cmd(
+        &mut self,
+        session: &mut Session,
+        cmd: EngineCmd,
+        ev_tx: &mpsc::Sender<EngineEvent>,
+    ) {
+        match cmd {
+            EngineCmd::ResyncMailbox => self.send_state(SessionState::Resyncing, ev_tx).await,
+            EngineCmd::RedoHandshake => {
+                if let Some(redo) = &mut self.redo {
+                    redo.request("requested by the daemon");
+                } else {
+                    warn!("handshake redo is off, ignoring RedoHandshake");
+                }
+            }
+            _ => {}
         }
         session.apply_cmd(cmd);
-        session.is_shutdown()
+    }
+
+    async fn send_state(&mut self, state: SessionState, ev_tx: &mpsc::Sender<EngineEvent>) {
+        if let Some(redo) = &mut self.redo {
+            redo.on_state(state);
+        }
+        let _ = ev_tx.send(EngineEvent::SessionState(state)).await;
+    }
+
+    /// Start the handshake again if it's due, before a Ping is answered.
+    async fn redo_if_due(&mut self, session: &mut Session, ev_tx: &mpsc::Sender<EngineEvent>) {
+        let Some(redo) = &mut self.redo else {
+            return;
+        };
+        if !redo.on_ping(session) {
+            return;
+        }
+        session.redo_handshake();
+        if !redo.negotiating {
+            self.send_state(SessionState::Negotiating, ev_tx).await;
+        }
     }
 
     /// Handle one `link.read` result. Returns `true` when the runner should exit.
@@ -114,6 +162,11 @@ impl<L: Link> CbEngine<L> {
                 return true;
             }
         };
+
+        if self.redo.as_mut().is_some_and(Redo::on_bytes) {
+            // A frame cut off by the silence would run into the next one.
+            *scanner = FrameScanner::new();
+        }
 
         let out = match scanner.push(&buf[..n]) {
             Err(err) => {
@@ -161,12 +214,7 @@ impl<L: Link> CbEngine<L> {
         frame: Frame,
     ) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if matches!(cmd, EngineCmd::ResyncMailbox) {
-                let _ = ev_tx
-                    .send(EngineEvent::SessionState(SessionState::Resyncing))
-                    .await;
-            }
-            session.apply_cmd(cmd);
+            self.apply_cmd(session, cmd, ev_tx).await;
         }
         if session.is_shutdown() {
             let _ = self.link.close().await;
@@ -174,6 +222,7 @@ impl<L: Link> CbEngine<L> {
         }
 
         if is_ping(&frame.payload) {
+            self.redo_if_due(session, ev_tx).await;
             if let Some(payload) = session.on_ping() {
                 let msg_ids = session.take_write_flushed();
                 let encoded = Frame { payload }.encode();
@@ -210,9 +259,7 @@ impl<L: Link> CbEngine<L> {
                 return true;
             }
             if is_snapshot {
-                let _ = ev_tx
-                    .send(EngineEvent::SessionState(SessionState::Synced))
-                    .await;
+                self.send_state(SessionState::Synced, ev_tx).await;
             }
         }
         false
@@ -232,6 +279,7 @@ mod tests {
 
     use super::CbEngine;
     use crate::event::{EngineCmd, EngineEvent, SessionState};
+    use crate::redo::HandshakeRedo;
     use crate::wire::{
         ACK_CAN, ACK_CAN_ZERO, DIRTY_RESET_SET_CAN, DUMP_SET_CAN, EMPTY_SET_CAN, GET_SYSTEM_DATA,
     };
@@ -1167,5 +1215,379 @@ mod tests {
             .await
             .expect("join")
             .expect("task");
+    }
+
+    /// A limit no test reaches.
+    const NEVER: Duration = Duration::from_secs(600);
+
+    fn limits(silence: u64, unfinished: u64, min_gap: u64) -> HandshakeRedo {
+        let ms = |v: u64| {
+            if v == 0 {
+                NEVER
+            } else {
+                Duration::from_millis(v)
+            }
+        };
+        HandshakeRedo {
+            silence: ms(silence),
+            unfinished: ms(unfinished),
+            min_gap: ms(min_gap),
+        }
+    }
+
+    /// No shortest time between redos, for tests that aren't about it.
+    const NO_GAP: u64 = 1;
+
+    struct Rig {
+        mock: Arc<Mutex<MockLink>>,
+        notify: Arc<Notify>,
+        cmd_tx: mpsc::Sender<EngineCmd>,
+        ev_rx: mpsc::Receiver<EngineEvent>,
+        join: tokio::task::JoinHandle<()>,
+    }
+
+    impl Rig {
+        fn start(redo: Option<HandshakeRedo>) -> Self {
+            let (link, mock, notify) = SharedMockLink::new();
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            let (ev_tx, ev_rx) = mpsc::channel(64);
+            let mut engine = CbEngine::new(link);
+            if let Some(limits) = redo {
+                engine = engine.with_handshake_redo(limits);
+            }
+            let join = tokio::spawn(engine.run(cmd_rx, ev_tx));
+            Self {
+                mock,
+                notify,
+                cmd_tx,
+                ev_rx,
+                join,
+            }
+        }
+
+        async fn push(&self, payload: &[u8]) {
+            push_frame(&self.mock, &self.notify, payload).await;
+        }
+
+        async fn push_raw(&self, bytes: &[u8]) {
+            self.mock.lock().await.push_inbound(bytes);
+            self.notify.notify_one();
+        }
+
+        async fn send(&self, cmd: EngineCmd) {
+            self.cmd_tx.send(cmd).await.unwrap();
+        }
+
+        /// Ping, and check that exactly `payload` comes back.
+        async fn ping(&self, payload: &[u8]) {
+            let _ = self.mock.lock().await.take_written();
+            self.push(b"Ping").await;
+            let want = encoded(payload);
+            wait_written_contains(&self.mock, &want).await;
+            assert_eq!(
+                String::from_utf8_lossy(self.mock.lock().await.written()),
+                String::from_utf8_lossy(&want)
+            );
+        }
+
+        /// Ping, and check that nothing comes back.
+        async fn quiet_ping(&self) {
+            let _ = self.mock.lock().await.take_written();
+            self.push(b"Ping").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(self.mock.lock().await.written().is_empty());
+        }
+
+        /// From `getSystemData` to the dump request.
+        async fn to_dump(&self) {
+            self.ping(GET_SYSTEM_DATA).await;
+            self.push(b"CAN2 in use").await;
+            self.reset_and_dump().await;
+        }
+
+        async fn reset_and_dump(&self) {
+            self.ping(DIRTY_RESET_SET_CAN).await;
+            let mut reset_rec = sample_record();
+            reset_rec.reg = RegId::new(0x06);
+            reset_rec.data = [0; 7];
+            self.push(&get_can_body(&[reset_rec])).await;
+            self.ping(ACK_CAN).await;
+            self.ping(DUMP_SET_CAN).await;
+        }
+
+        async fn finish_dump(&mut self) {
+            self.push(&get_can_body(&[sample_record()])).await;
+            let _ = recv_event(&mut self.ev_rx, |e| {
+                matches!(e, EngineEvent::SessionState(SessionState::Synced))
+            })
+            .await;
+        }
+
+        /// Ack, JZ18 reply, then the empty poll.
+        async fn settle(&self) {
+            self.ping(ACK_CAN).await;
+            let jz18 = crate::wire::build_jz18(UnitType::AIRCON, sample_record().unit_id);
+            self.ping(&crate::wire::build_set_can(&[jz18])).await;
+            self.ping(EMPTY_SET_CAN).await;
+        }
+
+        async fn sync(&mut self) {
+            self.to_dump().await;
+            self.finish_dump().await;
+            self.settle().await;
+        }
+
+        /// Events waiting now.
+        fn events(&mut self) -> Vec<EngineEvent> {
+            std::iter::from_fn(|| self.ev_rx.try_recv().ok()).collect()
+        }
+
+        fn states(&mut self) -> Vec<SessionState> {
+            self.events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    EngineEvent::SessionState(state) => Some(state),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn stop(self) {
+            self.send(EngineCmd::Shutdown).await;
+            timeout(Duration::from_secs(2), self.join)
+                .await
+                .expect("engine join timeout")
+                .expect("engine task");
+        }
+    }
+
+    async fn pause(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    #[tokio::test]
+    async fn redo_off_ignores_silence_command_and_unanswered_resync() {
+        let mut rig = Rig::start(None);
+        rig.sync().await;
+        let _ = rig.events();
+
+        pause(400).await;
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.ping(EMPTY_SET_CAN).await;
+        assert!(rig.events().is_empty());
+
+        rig.send(EngineCmd::ResyncMailbox).await;
+        rig.ping(DIRTY_RESET_SET_CAN).await;
+        rig.ping(DUMP_SET_CAN).await;
+        pause(400).await;
+        rig.quiet_ping().await;
+        assert_eq!(rig.states(), [SessionState::Resyncing]);
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn silence_then_data_redoes_the_handshake() {
+        let mut rig = Rig::start(Some(limits(300, 0, NO_GAP)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        pause(450).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        assert_eq!(rig.states(), [SessionState::Negotiating]);
+        rig.push(b"CAN2 in use").await;
+        rig.reset_and_dump().await;
+        rig.finish_dump().await;
+        rig.settle().await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn short_gap_does_not_redo() {
+        let mut rig = Rig::start(Some(limits(5000, 0, NO_GAP)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        pause(100).await;
+        rig.ping(EMPTY_SET_CAN).await;
+        assert!(rig.events().is_empty());
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn partial_frame_from_before_the_silence_is_dropped() {
+        let mut rig = Rig::start(Some(limits(300, 0, NO_GAP)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        rig.push_raw(b"<U>getCAN 1 0703abcde05").await;
+        pause(450).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        let events = rig.events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [EngineEvent::SessionState(SessionState::Negotiating)]
+            ),
+            "no CRC warning from the old half frame: {events:?}"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn redo_command_redoes_the_handshake_even_with_can2_in_use() {
+        // The long gap also shows the startup handshake doesn't count.
+        let mut rig = Rig::start(Some(limits(0, 0, 0)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        rig.push(b"CAN2 in use").await;
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        assert_eq!(rig.states(), [SessionState::Negotiating]);
+        rig.push(b"CAN2 in use").await;
+        rig.reset_and_dump().await;
+        rig.finish_dump().await;
+        rig.settle().await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn redos_are_delayed_by_the_gap_and_merged() {
+        let mut rig = Rig::start(Some(limits(0, 0, 700)));
+        rig.sync().await;
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.sync().await;
+        let _ = rig.events();
+
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.ping(EMPTY_SET_CAN).await;
+        assert!(rig.events().is_empty());
+
+        pause(800).await;
+        rig.sync().await;
+        pause(800).await;
+        rig.ping(EMPTY_SET_CAN).await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_startup_dump_is_redone_until_it_finishes() {
+        let mut rig = Rig::start(Some(limits(0, 300, 600)));
+        rig.to_dump().await;
+        rig.quiet_ping().await;
+        let _ = rig.events();
+
+        pause(400).await;
+        rig.to_dump().await;
+        // Late again, but too soon after the last redo.
+        pause(400).await;
+        rig.quiet_ping().await;
+        pause(300).await;
+        rig.to_dump().await;
+        assert!(
+            rig.states().is_empty(),
+            "Negotiating was already the last state sent"
+        );
+        rig.finish_dump().await;
+        // Only one JZ18, not one for each try.
+        rig.settle().await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_client_resync_is_redone() {
+        let mut rig = Rig::start(Some(limits(0, 500, NO_GAP)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        rig.send(EngineCmd::ResyncMailbox).await;
+        rig.ping(DIRTY_RESET_SET_CAN).await;
+        pause(300).await;
+        // Asking again doesn't restart the clock.
+        rig.send(EngineCmd::ResyncMailbox).await;
+        rig.ping(DIRTY_RESET_SET_CAN).await;
+        pause(300).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        assert_eq!(
+            rig.states(),
+            [
+                SessionState::Resyncing,
+                SessionState::Resyncing,
+                SessionState::Negotiating
+            ]
+        );
+        rig.push(b"CAN2 in use").await;
+        rig.reset_and_dump().await;
+        rig.finish_dump().await;
+        rig.settle().await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cb_that_has_not_spoken_is_not_redone() {
+        let mut rig = Rig::start(Some(limits(200, 200, 0)));
+        // Nothing at all, then line noise, each for longer than both limits.
+        pause(300).await;
+        rig.push_raw(&[0x00, 0xe1, 0x00, 0x00]).await;
+        pause(300).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        // A redo at that Ping would send getSystemData again, not the reset.
+        rig.push(b"CAN2 in use").await;
+        rig.reset_and_dump().await;
+        rig.finish_dump().await;
+        rig.settle().await;
+        // And none was counted against the gap.
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.ping(GET_SYSTEM_DATA).await;
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn redo_sends_queued_writes_and_reads_once_and_in_order() {
+        let mut rig = Rig::start(Some(limits(0, 0, 0)));
+        rig.sync().await;
+        let _ = rig.events();
+
+        let mut a = write_record();
+        a.data = [0x11; 7];
+        let mut b = write_record();
+        b.data = [0x22; 7];
+        rig.send(EngineCmd::RedoHandshake).await;
+        rig.send(EngineCmd::WriteRegisters(vec![
+            (a.clone(), Some("a".into())),
+            (b.clone(), Some("b".into())),
+        ]))
+        .await;
+        rig.send(EngineCmd::ReadRegister {
+            unit_type: UnitType::AIRCON,
+            unit_id: sample_record().unit_id,
+            reg: RegId::new(0x05),
+            zone: None,
+        })
+        .await;
+        rig.to_dump().await;
+        rig.finish_dump().await;
+        rig.ping(ACK_CAN).await;
+
+        let mut flush = write_record();
+        flush.unit_id = sample_record().unit_id;
+        let jz18 = crate::wire::build_jz18(UnitType::AIRCON, sample_record().unit_id);
+        rig.ping(&crate::wire::build_set_can(&[a, b, flush, jz18]))
+            .await;
+        rig.push(&get_can_body(&[sample_record()])).await;
+        let _ = recv_event(
+            &mut rig.ev_rx,
+            |e| matches!(e, EngineEvent::WriteFlushed(ids) if ids == &["a", "b"]),
+        )
+        .await;
+        let _ = recv_event(&mut rig.ev_rx, |e| {
+            matches!(e, EngineEvent::RegisterRead { data: Some(_), .. })
+        })
+        .await;
+        rig.ping(ACK_CAN).await;
+        rig.ping(EMPTY_SET_CAN).await;
+        assert!(rig.events().is_empty(), "no second ack or read reply");
+        rig.stop().await;
     }
 }

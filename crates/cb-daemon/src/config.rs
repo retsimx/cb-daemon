@@ -59,6 +59,24 @@ pub(crate) const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `Instant` overflow rationale as [`MAX_WS_IDLE_TIMEOUT`].
 pub(crate) const MAX_KEEPALIVE_SNAPSHOT_TIMEOUT: Duration = Duration::from_hours(8760);
 
+/// Default file for saved sensor pairings.
+pub(crate) const DEFAULT_SENSOR_RECOVERY_PATH: &str = "/var/lib/cb-daemon/sensor-pairings.json";
+
+/// Default number of recovery attempts before giving up.
+pub(crate) const DEFAULT_SENSOR_RECOVERY_MAX_ATTEMPTS: u32 = 3;
+
+/// Most recovery attempts that can be configured.
+pub(crate) const MAX_SENSOR_RECOVERY_MAX_ATTEMPTS: u32 = 10;
+
+/// Default wait between recovery attempts.
+pub(crate) const DEFAULT_SENSOR_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_mins(3);
+
+/// Shortest wait between recovery attempts that can be configured.
+pub(crate) const MIN_SENSOR_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_mins(2);
+
+/// Longest wait between recovery attempts (1 year).
+pub(crate) const MAX_SENSOR_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_hours(8760);
+
 const ETC_CONFIG: &str = "/etc/cb-daemon/config.toml";
 const CWD_CONFIG: &str = "./config.toml";
 
@@ -132,6 +150,14 @@ pub struct Config {
     pub keepalive_pong_timeout: Duration,
     /// Timeout waiting for a fresh engine snapshot after connect (> 0).
     pub snapshot_timeout: Duration,
+    /// Save sensor pairings and restore them if the CB loses them.
+    pub sensor_recovery_enabled: bool,
+    /// File for saved sensor pairings (absolute).
+    pub sensor_recovery_path: PathBuf,
+    /// Recovery attempts before giving up (1-10).
+    pub sensor_recovery_max_attempts: u32,
+    /// Wait between recovery attempts (120 s to 1 year).
+    pub sensor_recovery_retry_interval: Duration,
 }
 
 impl Default for Config {
@@ -150,6 +176,10 @@ impl Default for Config {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_pong_timeout: DEFAULT_KEEPALIVE_PONG_TIMEOUT,
             snapshot_timeout: DEFAULT_SNAPSHOT_TIMEOUT,
+            sensor_recovery_enabled: false,
+            sensor_recovery_path: PathBuf::from(DEFAULT_SENSOR_RECOVERY_PATH),
+            sensor_recovery_max_attempts: DEFAULT_SENSOR_RECOVERY_MAX_ATTEMPTS,
+            sensor_recovery_retry_interval: DEFAULT_SENSOR_RECOVERY_RETRY_INTERVAL,
         }
     }
 }
@@ -190,6 +220,14 @@ pub struct FileConfig {
     pub keepalive_pong_timeout_seconds: Option<u64>,
     /// Snapshot-wait timeout in seconds.
     pub snapshot_timeout_seconds: Option<u64>,
+    /// Turn sensor-pairing recovery on or off.
+    pub sensor_recovery_enabled: Option<bool>,
+    /// File for saved sensor pairings.
+    pub sensor_recovery_path: Option<PathBuf>,
+    /// Recovery attempts before giving up.
+    pub sensor_recovery_max_attempts: Option<u32>,
+    /// Wait between recovery attempts (seconds).
+    pub sensor_recovery_retry_seconds: Option<u64>,
 }
 
 /// CLI flags (only applied when present).
@@ -251,6 +289,22 @@ pub struct CliArgs {
     /// Snapshot-wait timeout in seconds.
     #[arg(long)]
     pub snapshot_timeout_seconds: Option<u64>,
+
+    /// Turn sensor-pairing recovery on or off (`true` or `false`).
+    #[arg(long)]
+    pub sensor_recovery_enabled: Option<bool>,
+
+    /// File for saved sensor pairings.
+    #[arg(long)]
+    pub sensor_recovery_path: Option<PathBuf>,
+
+    /// Recovery attempts before giving up (1-10).
+    #[arg(long)]
+    pub sensor_recovery_max_attempts: Option<u32>,
+
+    /// Wait between recovery attempts (seconds).
+    #[arg(long)]
+    pub sensor_recovery_retry_seconds: Option<u64>,
 }
 
 /// Environment overlay (manual; clear precedence over clap env feature).
@@ -284,6 +338,14 @@ pub struct EnvOverrides {
     pub keepalive_pong_timeout_seconds: Option<String>,
     /// `CB_DAEMON_SNAPSHOT_TIMEOUT_SECONDS`
     pub snapshot_timeout_seconds: Option<String>,
+    /// `CB_DAEMON_SENSOR_RECOVERY_ENABLED`
+    pub sensor_recovery_enabled: Option<String>,
+    /// `CB_DAEMON_SENSOR_RECOVERY_PATH`
+    pub sensor_recovery_path: Option<PathBuf>,
+    /// `CB_DAEMON_SENSOR_RECOVERY_MAX_ATTEMPTS`
+    pub sensor_recovery_max_attempts: Option<String>,
+    /// `CB_DAEMON_SENSOR_RECOVERY_RETRY_SECONDS`
+    pub sensor_recovery_retry_seconds: Option<String>,
 }
 
 impl EnvOverrides {
@@ -306,6 +368,10 @@ impl EnvOverrides {
             keepalive_pong_timeout_seconds: env::var("CB_DAEMON_KEEPALIVE_PONG_TIMEOUT_SECONDS")
                 .ok(),
             snapshot_timeout_seconds: env::var("CB_DAEMON_SNAPSHOT_TIMEOUT_SECONDS").ok(),
+            sensor_recovery_enabled: env::var("CB_DAEMON_SENSOR_RECOVERY_ENABLED").ok(),
+            sensor_recovery_path: env::var_os("CB_DAEMON_SENSOR_RECOVERY_PATH").map(PathBuf::from),
+            sensor_recovery_max_attempts: env::var("CB_DAEMON_SENSOR_RECOVERY_MAX_ATTEMPTS").ok(),
+            sensor_recovery_retry_seconds: env::var("CB_DAEMON_SENSOR_RECOVERY_RETRY_SECONDS").ok(),
         }
     }
 }
@@ -434,6 +500,18 @@ fn apply_file(cfg: &mut Config, file: &FileConfig) -> Result<()> {
     if let Some(seconds) = file.snapshot_timeout_seconds {
         cfg.snapshot_timeout = Duration::from_secs(seconds);
     }
+    if let Some(enabled) = file.sensor_recovery_enabled {
+        cfg.sensor_recovery_enabled = enabled;
+    }
+    if let Some(ref path) = file.sensor_recovery_path {
+        cfg.sensor_recovery_path.clone_from(path);
+    }
+    if let Some(attempts) = file.sensor_recovery_max_attempts {
+        cfg.sensor_recovery_max_attempts = attempts;
+    }
+    if let Some(seconds) = file.sensor_recovery_retry_seconds {
+        cfg.sensor_recovery_retry_interval = Duration::from_secs(seconds);
+    }
     Ok(())
 }
 
@@ -501,6 +579,25 @@ fn apply_env(cfg: &mut Config, env: &EnvOverrides) -> Result<()> {
             .with_context(|| format!("CB_DAEMON_SNAPSHOT_TIMEOUT_SECONDS `{raw}`"))?;
         cfg.snapshot_timeout = Duration::from_secs(seconds);
     }
+    if let Some(ref raw) = env.sensor_recovery_enabled {
+        cfg.sensor_recovery_enabled = raw
+            .parse()
+            .with_context(|| format!("CB_DAEMON_SENSOR_RECOVERY_ENABLED `{raw}`"))?;
+    }
+    if let Some(ref path) = env.sensor_recovery_path {
+        cfg.sensor_recovery_path.clone_from(path);
+    }
+    if let Some(ref raw) = env.sensor_recovery_max_attempts {
+        cfg.sensor_recovery_max_attempts = raw
+            .parse()
+            .with_context(|| format!("CB_DAEMON_SENSOR_RECOVERY_MAX_ATTEMPTS `{raw}`"))?;
+    }
+    if let Some(ref raw) = env.sensor_recovery_retry_seconds {
+        let seconds: u64 = raw
+            .parse()
+            .with_context(|| format!("CB_DAEMON_SENSOR_RECOVERY_RETRY_SECONDS `{raw}`"))?;
+        cfg.sensor_recovery_retry_interval = Duration::from_secs(seconds);
+    }
     Ok(())
 }
 
@@ -543,6 +640,18 @@ fn apply_cli(cfg: &mut Config, cli: &CliArgs) -> Result<()> {
     }
     if let Some(seconds) = cli.snapshot_timeout_seconds {
         cfg.snapshot_timeout = Duration::from_secs(seconds);
+    }
+    if let Some(enabled) = cli.sensor_recovery_enabled {
+        cfg.sensor_recovery_enabled = enabled;
+    }
+    if let Some(ref path) = cli.sensor_recovery_path {
+        cfg.sensor_recovery_path.clone_from(path);
+    }
+    if let Some(attempts) = cli.sensor_recovery_max_attempts {
+        cfg.sensor_recovery_max_attempts = attempts;
+    }
+    if let Some(seconds) = cli.sensor_recovery_retry_seconds {
+        cfg.sensor_recovery_retry_interval = Duration::from_secs(seconds);
     }
     Ok(())
 }
@@ -635,6 +744,29 @@ fn validate(cfg: &Config) -> Result<()> {
                 value.as_secs()
             );
         }
+    }
+    // Checked even when recovery is off, so a bad value fails at startup.
+    if !cfg.sensor_recovery_path.is_absolute() {
+        bail!(
+            "sensor_recovery_path must be absolute, got `{}`",
+            cfg.sensor_recovery_path.display()
+        );
+    }
+    if !(1..=MAX_SENSOR_RECOVERY_MAX_ATTEMPTS).contains(&cfg.sensor_recovery_max_attempts) {
+        bail!(
+            "sensor_recovery_max_attempts must be 1 to {MAX_SENSOR_RECOVERY_MAX_ATTEMPTS}, got {}",
+            cfg.sensor_recovery_max_attempts
+        );
+    }
+    if !(MIN_SENSOR_RECOVERY_RETRY_INTERVAL..=MAX_SENSOR_RECOVERY_RETRY_INTERVAL)
+        .contains(&cfg.sensor_recovery_retry_interval)
+    {
+        bail!(
+            "sensor_recovery_retry_seconds must be {} to {} seconds, got {}",
+            MIN_SENSOR_RECOVERY_RETRY_INTERVAL.as_secs(),
+            MAX_SENSOR_RECOVERY_RETRY_INTERVAL.as_secs(),
+            cfg.sensor_recovery_retry_interval.as_secs()
+        );
     }
     Ok(())
 }
@@ -735,6 +867,13 @@ mod tests {
         assert_eq!(DEFAULT_KEEPALIVE_INTERVAL, Duration::from_secs(30));
         assert_eq!(DEFAULT_KEEPALIVE_PONG_TIMEOUT, Duration::from_secs(75));
         assert_eq!(DEFAULT_SNAPSHOT_TIMEOUT, Duration::from_secs(15));
+        assert!(!cfg.sensor_recovery_enabled);
+        assert_eq!(
+            cfg.sensor_recovery_path,
+            Path::new("/var/lib/cb-daemon/sensor-pairings.json")
+        );
+        assert_eq!(cfg.sensor_recovery_max_attempts, 3);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_mins(3));
     }
 
     #[test]
@@ -777,6 +916,10 @@ ws_idle_retry_seconds = 120
             keepalive_interval_seconds: Some("40".into()),
             keepalive_pong_timeout_seconds: Some("90".into()),
             snapshot_timeout_seconds: Some("20".into()),
+            sensor_recovery_enabled: None,
+            sensor_recovery_path: None,
+            sensor_recovery_max_attempts: None,
+            sensor_recovery_retry_seconds: None,
             config: None,
         };
         apply_env(&mut cfg, &env).unwrap();
@@ -795,6 +938,10 @@ ws_idle_retry_seconds = 120
             keepalive_interval_seconds: Some(50),
             keepalive_pong_timeout_seconds: Some(100),
             snapshot_timeout_seconds: Some(25),
+            sensor_recovery_enabled: None,
+            sensor_recovery_path: None,
+            sensor_recovery_max_attempts: None,
+            sensor_recovery_retry_seconds: None,
             config: None,
         };
         apply_cli(&mut cfg, &cli).unwrap();
@@ -1300,5 +1447,188 @@ log_level = "debug"
             ..Config::default()
         };
         validate(&cfg).unwrap();
+    }
+
+    fn sensor_recovery_file() -> FileConfig {
+        toml::from_str(
+            r#"
+sensor_recovery_enabled = true
+sensor_recovery_path = "/srv/file.json"
+sensor_recovery_max_attempts = 4
+sensor_recovery_retry_seconds = 200
+"#,
+        )
+        .unwrap()
+    }
+
+    fn sensor_recovery_env() -> EnvOverrides {
+        EnvOverrides {
+            sensor_recovery_enabled: Some("false".into()),
+            sensor_recovery_path: Some(PathBuf::from("/srv/env.json")),
+            sensor_recovery_max_attempts: Some("5".into()),
+            sensor_recovery_retry_seconds: Some("300".into()),
+            ..EnvOverrides::default()
+        }
+    }
+
+    #[test]
+    fn sensor_recovery_each_layer_overrides_the_one_below() {
+        let mut cfg = Config::default();
+        apply_file(&mut cfg, &sensor_recovery_file()).unwrap();
+        assert!(cfg.sensor_recovery_enabled);
+        assert_eq!(cfg.sensor_recovery_path, Path::new("/srv/file.json"));
+        assert_eq!(cfg.sensor_recovery_max_attempts, 4);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_secs(200));
+
+        apply_env(&mut cfg, &sensor_recovery_env()).unwrap();
+        assert!(!cfg.sensor_recovery_enabled);
+        assert_eq!(cfg.sensor_recovery_path, Path::new("/srv/env.json"));
+        assert_eq!(cfg.sensor_recovery_max_attempts, 5);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_mins(5));
+
+        let cli = CliArgs::try_parse_from([
+            "cb-daemon",
+            "--sensor-recovery-enabled",
+            "true",
+            "--sensor-recovery-path",
+            "/srv/cli.json",
+            "--sensor-recovery-max-attempts",
+            "6",
+            "--sensor-recovery-retry-seconds",
+            "400",
+        ])
+        .unwrap();
+        apply_cli(&mut cfg, &cli).unwrap();
+        validate(&cfg).unwrap();
+        assert!(cfg.sensor_recovery_enabled);
+        assert_eq!(cfg.sensor_recovery_path, Path::new("/srv/cli.json"));
+        assert_eq!(cfg.sensor_recovery_max_attempts, 6);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_secs(400));
+    }
+
+    #[test]
+    fn sensor_recovery_cli_absent_leaves_lower_value() {
+        let cli = CliArgs::try_parse_from(["cb-daemon"]).unwrap();
+
+        let mut cfg = Config::default();
+        apply_file(&mut cfg, &sensor_recovery_file()).unwrap();
+        apply_cli(&mut cfg, &cli).unwrap();
+        assert!(cfg.sensor_recovery_enabled);
+        assert_eq!(cfg.sensor_recovery_path, Path::new("/srv/file.json"));
+        assert_eq!(cfg.sensor_recovery_max_attempts, 4);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_secs(200));
+
+        apply_env(&mut cfg, &sensor_recovery_env()).unwrap();
+        apply_cli(&mut cfg, &cli).unwrap();
+        assert!(!cfg.sensor_recovery_enabled);
+        assert_eq!(cfg.sensor_recovery_path, Path::new("/srv/env.json"));
+        assert_eq!(cfg.sensor_recovery_max_attempts, 5);
+        assert_eq!(cfg.sensor_recovery_retry_interval, Duration::from_mins(5));
+    }
+
+    #[test]
+    fn sensor_recovery_cli_false_beats_env_true() {
+        let mut cfg = Config::default();
+        let env = EnvOverrides {
+            sensor_recovery_enabled: Some("true".into()),
+            ..EnvOverrides::default()
+        };
+        apply_env(&mut cfg, &env).unwrap();
+        assert!(cfg.sensor_recovery_enabled);
+
+        let cli =
+            CliArgs::try_parse_from(["cb-daemon", "--sensor-recovery-enabled", "false"]).unwrap();
+        apply_cli(&mut cfg, &cli).unwrap();
+        assert!(!cfg.sensor_recovery_enabled);
+    }
+
+    #[test]
+    fn sensor_recovery_cli_enabled_needs_true_or_false() {
+        assert!(CliArgs::try_parse_from(["cb-daemon", "--sensor-recovery-enabled"]).is_err());
+        assert!(CliArgs::try_parse_from(["cb-daemon", "--sensor-recovery-enabled", "1"]).is_err());
+    }
+
+    #[test]
+    fn sensor_recovery_limits_pass_validation() {
+        for attempts in [1, 10] {
+            let cfg = Config {
+                sensor_recovery_max_attempts: attempts,
+                ..Config::default()
+            };
+            validate(&cfg).unwrap();
+        }
+        for seconds in [120, 31_536_000] {
+            let cfg = Config {
+                sensor_recovery_retry_interval: Duration::from_secs(seconds),
+                ..Config::default()
+            };
+            validate(&cfg).unwrap();
+        }
+    }
+
+    #[test]
+    fn sensor_recovery_outside_limits_rejected_when_disabled() {
+        for attempts in [0, 11] {
+            let cfg = Config {
+                sensor_recovery_max_attempts: attempts,
+                ..Config::default()
+            };
+            let err = validate(&cfg).unwrap_err().to_string();
+            assert!(err.contains("sensor_recovery_max_attempts"), "{err}");
+        }
+        for seconds in [119, 31_536_001] {
+            let cfg = Config {
+                sensor_recovery_retry_interval: Duration::from_secs(seconds),
+                ..Config::default()
+            };
+            let err = validate(&cfg).unwrap_err().to_string();
+            assert!(err.contains("sensor_recovery_retry_seconds"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sensor_recovery_relative_path_rejected_when_disabled() {
+        let cfg = Config {
+            sensor_recovery_path: PathBuf::from("relative/pairings.json"),
+            ..Config::default()
+        };
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("sensor_recovery_path must be absolute"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sensor_recovery_env_bad_values_error() {
+        let cases = [
+            (
+                EnvOverrides {
+                    sensor_recovery_enabled: Some("yes".into()),
+                    ..EnvOverrides::default()
+                },
+                "CB_DAEMON_SENSOR_RECOVERY_ENABLED",
+            ),
+            (
+                EnvOverrides {
+                    sensor_recovery_max_attempts: Some("many".into()),
+                    ..EnvOverrides::default()
+                },
+                "CB_DAEMON_SENSOR_RECOVERY_MAX_ATTEMPTS",
+            ),
+            (
+                EnvOverrides {
+                    sensor_recovery_retry_seconds: Some("3m".into()),
+                    ..EnvOverrides::default()
+                },
+                "CB_DAEMON_SENSOR_RECOVERY_RETRY_SECONDS",
+            ),
+        ];
+        for (env, name) in cases {
+            let mut cfg = Config::default();
+            let err = apply_env(&mut cfg, &env).unwrap_err();
+            let full = format!("{err:#}");
+            assert!(full.contains(name), "{full}");
+        }
     }
 }

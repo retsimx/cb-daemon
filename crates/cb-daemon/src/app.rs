@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aa_engine::{CbEngine, EngineCmd, EngineEvent};
+use aa_frame::Frame;
 use aa_link::{
     AOA_DEFAULT_PATH, AoaLink, AoaOpenOptions, Link, MockLink, TTY_DEFAULT_PATH, TtyLink,
     TtyOpenOptions,
@@ -18,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::config::{Backend, Config, DEFAULT_WS_IDLE_RETRY_INTERVAL, DEFAULT_WS_IDLE_TIMEOUT};
 use crate::mock_feeder::{self, FeederSpec, SharedMockLink, WireEntry};
+use crate::recovery_task::{self, RecoveryTiming};
 use crate::ws::{self, WsEvent, WsState};
 
 /// Channel capacity for engine cmd / event mpsc (architecture default).
@@ -96,6 +98,7 @@ impl App {
             DEFAULT_WS_IDLE_TIMEOUT,
             DEFAULT_WS_IDLE_RETRY_INTERVAL,
             ws::SessionTimeouts::default(),
+            None,
         )
         .await?;
         Ok(handle)
@@ -131,6 +134,7 @@ impl App {
             DEFAULT_WS_IDLE_TIMEOUT,
             DEFAULT_WS_IDLE_RETRY_INTERVAL,
             ws::SessionTimeouts::default(),
+            None,
         )
         .await
     }
@@ -177,6 +181,7 @@ impl App {
             ws_idle_timeout,
             ws_idle_retry_interval,
             ws::SessionTimeouts::default(),
+            None,
         )
         .await
     }
@@ -204,6 +209,32 @@ impl App {
             ws_idle_timeout,
             ws_idle_retry_interval,
             timeouts,
+            None,
+        )
+        .await
+    }
+
+    /// Mock daemon set up from `config` (bind address, idle failsafe, session
+    /// timeouts and sensor recovery), with `timing` shortening the recovery
+    /// limits.
+    ///
+    /// Test support for sensor recovery.
+    ///
+    /// # Errors
+    ///
+    /// Propagates bind / spawn failures.
+    pub async fn spawn_mock_with_recovery(
+        config: &Config,
+        feeder: FeederSpec,
+        timing: RecoveryTiming,
+    ) -> anyhow::Result<(AppHandle, MockLinkCtrl)> {
+        Self::spawn_mock_ctrl_inner(
+            config.bind,
+            Some(feeder),
+            config.ws_idle_timeout,
+            config.ws_idle_retry_interval,
+            config_timeouts(config),
+            recovery_task::Options::from_config(config, timing),
         )
         .await
     }
@@ -216,6 +247,7 @@ impl App {
         ws_idle_timeout: Duration,
         ws_idle_retry_interval: Duration,
         timeouts: ws::SessionTimeouts,
+        recovery: Option<recovery_task::Options>,
     ) -> anyhow::Result<(AppHandle, MockLinkCtrl)> {
         let listener = TcpListener::bind(bind)
             .await
@@ -242,6 +274,7 @@ impl App {
                 ws_idle_timeout,
                 ws_idle_retry_interval,
                 timeouts,
+                recovery,
             )
             .await
         });
@@ -308,6 +341,15 @@ impl MockLinkCtrl {
         .unwrap_or(false)
     }
 
+    /// Send one frame to the engine as if the CB had sent it.
+    pub async fn push_from_cb(&self, payload: &[u8]) {
+        let frame = Frame {
+            payload: payload.to_vec(),
+        };
+        self.mock.lock().await.push_inbound(&frame.encode());
+        self.notify.notify_one();
+    }
+
     /// Snapshot of every wire record since startup, in chronological order:
     /// frames the engine wrote ([`WireEntry::Tx`]) and chunks it read
     /// ([`WireEntry::Rx`], i.e. frames the feeder pushed inbound).
@@ -351,6 +393,7 @@ pub async fn run_with_listener(config: Config, listener: TcpListener) -> anyhow:
         wait_shutdown_signal().await;
         let _ = signal_shutdown.send(());
     });
+    let recovery = recovery_task::Options::from_config(&config, RecoveryTiming::default());
     match config.backend {
         Backend::Mock => {
             run_mock_with_listener(
@@ -361,6 +404,7 @@ pub async fn run_with_listener(config: Config, listener: TcpListener) -> anyhow:
                 config.ws_idle_timeout,
                 config.ws_idle_retry_interval,
                 config_timeouts(&config),
+                recovery,
             )
             .await
         }
@@ -376,6 +420,7 @@ pub async fn run_with_listener(config: Config, listener: TcpListener) -> anyhow:
                 config.ws_idle_timeout,
                 config.ws_idle_retry_interval,
                 config_timeouts(&config),
+                recovery,
             )
             .await
         }
@@ -391,6 +436,7 @@ pub async fn run_with_listener(config: Config, listener: TcpListener) -> anyhow:
                 config.ws_idle_timeout,
                 config.ws_idle_retry_interval,
                 config_timeouts(&config),
+                recovery,
             )
             .await
         }
@@ -437,6 +483,7 @@ async fn open_tty(config: &Config) -> anyhow::Result<TtyLink> {
 }
 
 /// Mock path: [`SharedMockLink`] + optional negotiate/dump feeder. Never opens `/dev/usb_accessory`.
+#[allow(clippy::too_many_arguments)]
 async fn run_mock_with_listener(
     listener: TcpListener,
     shutdown_rx: oneshot::Receiver<()>,
@@ -445,6 +492,7 @@ async fn run_mock_with_listener(
     ws_idle_timeout: Duration,
     ws_idle_retry_interval: Duration,
     timeouts: ws::SessionTimeouts,
+    recovery: Option<recovery_task::Options>,
 ) -> anyhow::Result<()> {
     let (link, mock, notify) = SharedMockLink::new();
     run_mock_with_parts(
@@ -458,6 +506,7 @@ async fn run_mock_with_listener(
         ws_idle_timeout,
         ws_idle_retry_interval,
         timeouts,
+        recovery,
     )
     .await
 }
@@ -476,6 +525,7 @@ async fn run_mock_with_parts(
     ws_idle_timeout: Duration,
     ws_idle_retry_interval: Duration,
     timeouts: ws::SessionTimeouts,
+    recovery: Option<recovery_task::Options>,
 ) -> anyhow::Result<()> {
     let feeder = feeder.map(|spec| tokio::spawn(mock_feeder::run_feeder(mock, notify, spec)));
     let result = run_with_link(
@@ -487,6 +537,7 @@ async fn run_mock_with_parts(
         ws_idle_timeout,
         ws_idle_retry_interval,
         timeouts,
+        recovery,
     )
     .await;
     if let Some(feeder) = feeder {
@@ -500,13 +551,25 @@ async fn run_mock_with_parts(
 async fn run_with_link<L: Link + 'static>(
     listener: TcpListener,
     link: L,
-    shutdown_rx: oneshot::Receiver<()>,
+    mut shutdown_rx: oneshot::Receiver<()>,
     cmd_spy: Option<Arc<Mutex<Vec<EngineCmd>>>>,
     unit_id_hint: Option<aa_registers::UnitId>,
     ws_idle_timeout: Duration,
     ws_idle_retry_interval: Duration,
     timeouts: ws::SessionTimeouts,
+    recovery: Option<recovery_task::Options>,
 ) -> anyhow::Result<()> {
+    // Saved pairings are loaded before a client can write one. The load has a
+    // time limit, and a shutdown doesn't wait for it.
+    let recovery = match recovery {
+        Some(options) => tokio::select! {
+            loaded = recovery_task::Loaded::load(options) => loaded,
+            _ = &mut shutdown_rx => return Ok(()),
+        },
+        None => None,
+    };
+    let tracker = recovery.as_ref().map(|loaded| loaded.tracker.clone());
+
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(CHANNEL_BOUND);
     let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>(CHANNEL_BOUND);
     let (snapshot_tx, snapshot_rx) = watch::channel::<Option<ws::HeldSnapshot>>(None);
@@ -514,15 +577,20 @@ async fn run_with_link<L: Link + 'static>(
     let (broadcast_tx, _) = broadcast::channel::<WsEvent>(CHANNEL_BOUND);
     let (clients_tx, _) = watch::channel::<usize>(0);
 
-    let engine = CbEngine::new(link);
+    let mut engine = CbEngine::new(link);
+    if let Some(loaded) = &recovery {
+        engine = engine.with_handshake_redo(loaded.redo);
+    }
     let engine_join = tokio::spawn(async move {
         engine.run(cmd_rx, ev_tx).await;
     });
 
     let fanout_tx = broadcast_tx.clone();
+    let fanout_tracker = tracker.clone();
     let fanout_join = tokio::spawn(async move {
-        fanout_events(ev_rx, snapshot_tx, status_tx, fanout_tx).await;
+        fanout_events(ev_rx, snapshot_tx, status_tx, fanout_tx, fanout_tracker).await;
     });
+    let mut recovery = recovery.map(|loaded| loaded.spawn(cmd_tx.clone(), cmd_spy.clone()));
 
     let state = WsState {
         cmd_tx: cmd_tx.clone(),
@@ -533,6 +601,7 @@ async fn run_with_link<L: Link + 'static>(
         unit_id_hint,
         clients: clients_tx,
         timeouts,
+        recovery: tracker,
     };
     let router = ws::router(state.clone());
     // Detached: the watchdog holds its own state clones and never blocks
@@ -546,6 +615,9 @@ async fn run_with_link<L: Link + 'static>(
 
     let serve_result = serve.await.context("axum serve");
 
+    if let Some(recovery) = &mut recovery {
+        recovery.stop_task().await;
+    }
     if let Err(err) = cmd_tx.send(EngineCmd::Shutdown).await {
         warn!(?err, "engine already stopped when sending Shutdown");
     }
@@ -557,8 +629,12 @@ async fn run_with_link<L: Link + 'static>(
         Ok(Err(err)) => warn!(?err, "engine task join error"),
         Err(_) => warn!("engine task join timed out"),
     }
-    fanout_join.abort();
-    let _ = fanout_join.await;
+    if let Some(recovery) = recovery {
+        recovery.finish(fanout_join).await;
+    } else {
+        fanout_join.abort();
+        let _ = fanout_join.await;
+    }
 
     serve_result?;
     Ok(())
@@ -569,10 +645,18 @@ async fn fanout_events(
     snapshot_tx: watch::Sender<Option<ws::HeldSnapshot>>,
     status_tx: watch::Sender<StatusState>,
     broadcast_tx: broadcast::Sender<WsEvent>,
+    tracker: Option<recovery_task::Tracker>,
 ) {
     while let Some(ev) = ev_rx.recv().await {
+        // Before the broadcast: recovery sees every event, in order, and has
+        // learned a write before its client is acked.
+        if let Some(tracker) = &tracker {
+            tracker.on_event(&ev);
+        }
         match &ev {
-            EngineEvent::Snapshot { bank, can_records } => {
+            EngineEvent::Snapshot {
+                bank, can_records, ..
+            } => {
                 info!(
                     records = can_records.as_ref().map_or(0, Vec::len),
                     "engine dump snapshot held"
@@ -614,7 +698,7 @@ async fn fanout_events(
                 if !records.is_empty() {
                     let current = snapshot_tx.borrow().clone();
                     if let Some(held) = current {
-                        let mut bank = held.bank.clone();
+                        let mut bank = held.bank;
                         for record in records {
                             bank.apply(record);
                         }

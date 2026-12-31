@@ -80,6 +80,10 @@ Canonical example: [`packaging/cb-daemon.example.toml`](packaging/cb-daemon.exam
 | `keepalive_interval_seconds` | `30` | Seconds between daemon-initiated WebSocket pings per connected session; ≥ 1 (max 1 year) |
 | `keepalive_pong_timeout_seconds` | `75` | Seconds of client silence before the session is closed; must be ≥ `keepalive_interval_seconds` (max 1 year) |
 | `snapshot_timeout_seconds` | `15` | Seconds a connecting client waits for the first engine snapshot before receiving `link_down` and being closed; > 0 (max 1 year) |
+| `sensor_recovery_enabled` | `false` | `true` or `false`, see [Sensor-pairing recovery](#sensor-pairing-recovery) |
+| `sensor_recovery_path` | `/var/lib/cb-daemon/sensor-pairings.json` | Absolute path of the saved pairings |
+| `sensor_recovery_max_attempts` | `3` | 1 to 10 |
+| `sensor_recovery_retry_seconds` | `180` | Wait between attempts, 120 to 31536000 (1 year) |
 
 The WebSocket idle failsafe is edge-triggered: when the last WebSocket client disconnects (or the daemon boots with none), it queues the power-off write **once**, `ws_idle_timeout_minutes` later, and then latches until a client reconnects. A reconnect starts a fresh idle episode. The failsafe is open-loop — the daemon transmits the power-off frame but cannot verify the unit obeyed — so a fresh episode re-arms on the next disconnect; consecutive fires across episodes are rate-limited to at most one per `ws_idle_retry_seconds` (floored at 1 s). This replaces the previous behavior, which re-sent the frame (and logged a warning) every retry interval for as long as no client was connected, an unbounded open loop that could fill the log filesystem.
 
@@ -87,15 +91,59 @@ The WebSocket idle failsafe is edge-triggered: when the last WebSocket client di
 
 ### Environment
 
-`CB_DAEMON_CONFIG`, `CB_DAEMON_BACKEND`, `CB_DAEMON_DEVICE`, `CB_DAEMON_BIND`, `CB_DAEMON_LOG_LEVEL`, `CB_DAEMON_UNIT_ID_HINT`, `CB_DAEMON_AOA_CHUNK_SIZE`, `CB_DAEMON_AOA_CHUNK_DELAY_MS`, `CB_DAEMON_TTY_BAUD`, `CB_DAEMON_WS_IDLE_TIMEOUT_MINUTES`, `CB_DAEMON_WS_IDLE_RETRY_SECONDS`, `CB_DAEMON_KEEPALIVE_INTERVAL_SECONDS`, `CB_DAEMON_KEEPALIVE_PONG_TIMEOUT_SECONDS`, `CB_DAEMON_SNAPSHOT_TIMEOUT_SECONDS`
+`CB_DAEMON_CONFIG`, `CB_DAEMON_BACKEND`, `CB_DAEMON_DEVICE`, `CB_DAEMON_BIND`, `CB_DAEMON_LOG_LEVEL`, `CB_DAEMON_UNIT_ID_HINT`, `CB_DAEMON_AOA_CHUNK_SIZE`, `CB_DAEMON_AOA_CHUNK_DELAY_MS`, `CB_DAEMON_TTY_BAUD`, `CB_DAEMON_WS_IDLE_TIMEOUT_MINUTES`, `CB_DAEMON_WS_IDLE_RETRY_SECONDS`, `CB_DAEMON_KEEPALIVE_INTERVAL_SECONDS`, `CB_DAEMON_KEEPALIVE_PONG_TIMEOUT_SECONDS`, `CB_DAEMON_SNAPSHOT_TIMEOUT_SECONDS`, `CB_DAEMON_SENSOR_RECOVERY_ENABLED`, `CB_DAEMON_SENSOR_RECOVERY_PATH`, `CB_DAEMON_SENSOR_RECOVERY_MAX_ATTEMPTS`, `CB_DAEMON_SENSOR_RECOVERY_RETRY_SECONDS`
 
 ### CLI
 
-`--config`, `--backend`, `--device`, `--bind`, `--log-level`, `--unit-id-hint`, `--aoa-chunk-size`, `--aoa-chunk-delay-ms`, `--tty-baud`, `--ws-idle-timeout-minutes`, `--ws-idle-retry-seconds`, `--keepalive-interval-seconds`, `--keepalive-pong-timeout-seconds`, `--snapshot-timeout-seconds`
+`--config`, `--backend`, `--device`, `--bind`, `--log-level`, `--unit-id-hint`, `--aoa-chunk-size`, `--aoa-chunk-delay-ms`, `--tty-baud`, `--ws-idle-timeout-minutes`, `--ws-idle-retry-seconds`, `--keepalive-interval-seconds`, `--keepalive-pong-timeout-seconds`, `--snapshot-timeout-seconds`, `--sensor-recovery-enabled <true|false>`, `--sensor-recovery-path`, `--sensor-recovery-max-attempts`, `--sensor-recovery-retry-seconds`
 
 ### Logging
 
 `log_level` / `CB_DAEMON_LOG_LEVEL` / `--log-level` set the tracing filter when `RUST_LOG` is unset. If `RUST_LOG` is set, it overrides those sources (standard `tracing-subscriber` `EnvFilter` behavior).
+
+## Sensor-pairing recovery
+
+The CB this was written for has lost all of its sensor pairings after losing power. With `sensor_recovery_enabled = true` (off by default), cb-daemon saves the pairings and writes them back.
+
+It learns a pairing when a client writes register `12` (the one that pairs a sensor to a zone), so it doesn't know about sensors you've already paired. After turning it on, pair each sensor again from your client. To remove a saved pairing, write sensor ID `000000` to that zone.
+
+### When it restores
+
+*Every* saved zone has to show no sensor, 0.0 °C and zero signal for 30 s. If a pairing was written recently, the first attempt also waits until `sensor_recovery_retry_seconds` after that write. Later attempts are at least that far apart too, and skip any zones that are already working. The daemon doesn't remember the last write across a restart, so a write from before a restart doesn't delay anything.
+
+If you pair a zone by hand and it starts working before the 30 s are up, the other zones aren't restored. After the 30 s, pairing a zone by hand delays the others but doesn't stop the recovery. Once it has given up, pairing a zone by hand won't bring the others back.
+
+After `sensor_recovery_max_attempts` attempts it logs the zones that are still missing and gives up. It only tries again if every saved zone is lost and one of these has happened since the last attempt began:
+
+- a saved zone worked
+- the daemon restarted
+- the handshake was redone
+- a client sent `resync`
+
+The CB can also restart while the Pi stays up. To catch that, the daemon redoes the handshake if it hears from the CB again after 10 s of silence, and once it has saved pairings it asks the CB for its registers every 10 minutes. If the CB doesn't answer that, the daemon redoes the handshake once, and not again until the CB answers one of these checks. Clients see `negotiating` while that happens.
+
+### What it doesn't do
+
+- Start on a partial loss, which can look like a failed sensor.
+- Start if the CB isn't reporting one of the saved zones at all. The daemon logs a warning that names the zone, and you can remove its saved pairing by writing `000000` to it.
+- Spot a zone that's paired to the wrong sensor.
+- Recover from a serial or USB link error. You'll need to restart the daemon for that.
+- Turn zones back on. The only setting it writes is register `12`.
+
+### The pairing file
+
+The file at `sensor_recovery_path` has to survive a reboot, so check that `/var/lib` does and don't use the Pi's RAM-backed `/var/log`. On Android (Magisk), use something like `/data/adb/cb-daemon/sensor-pairings.json`.
+
+- A corrupt or unreadable file is renamed with a `.corrupt-N` suffix and the daemon starts with no saved pairings, so you'll need to pair the sensors again.
+- If that rename fails, or the path isn't a regular file (a directory or symlink, for example), it's left alone and nothing is saved.
+- A failed save is retried after a client's next pairing write.
+- If loading takes over 5 s, recovery stays off until the daemon is restarted.
+
+### Turning it off or rolling back
+
+Older builds won't start with the new config keys or CLI flags, so remove them (even `sensor_recovery_enabled = false`) or restore the old config. Older builds silently ignore the `CB_DAEMON_SENSOR_RECOVERY_*` variables.
+
+Pairings you change while recovery is off, or on an older build, aren't saved. If you turn it back on later, delete the pairing file first and pair every sensor again. Otherwise an old sensor could be restored.
 
 ## Development
 
