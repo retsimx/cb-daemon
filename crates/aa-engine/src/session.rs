@@ -53,6 +53,8 @@ pub(crate) struct Session {
     /// consumed by the runner to emit [`EngineEvent::WriteFlushed`] after the
     /// frame is transmitted.
     write_flushed: Vec<String>,
+    /// Records received since the current dump began, for the Snapshot.
+    dump_records: Vec<CanRecord>,
     /// Last complete non-Ping frame's CRC outcome (OEM `f4170w`): valid frames
     /// set 1, CRC-failed frames set 0; feeds the outbound `ackCAN 0|1` polarity.
     crc_ok: bool,
@@ -94,6 +96,7 @@ impl Session {
             dirty_reset_sent: false,
             reset_nacks: 0,
             write_flushed: Vec::new(),
+            dump_records: Vec::new(),
             crc_ok: true,
             can_in_use: false,
             last_set_can: None,
@@ -106,6 +109,42 @@ impl Session {
     #[must_use]
     pub(crate) const fn is_shutdown(&self) -> bool {
         self.shutdown
+    }
+
+    /// No Ping has been answered yet.
+    #[must_use]
+    pub(crate) fn is_unstarted(&self) -> bool {
+        self.state == State::Init
+    }
+
+    /// The last dump finished and no new handshake or dump has begun.
+    #[must_use]
+    pub(crate) fn is_synced(&self) -> bool {
+        self.state == State::Steady
+    }
+
+    /// Go back to the handshake: the next Ping gets `getSystemData`. The bank,
+    /// pending reads and clients' queued writes stay. Unsent JZ18 replies,
+    /// pairing writes and register requests of the daemon's own don't.
+    pub(crate) fn redo_handshake(&mut self) {
+        // Same clean-up as a resync, plus what only a new handshake resets.
+        self.apply_cmd(EngineCmd::ResyncMailbox);
+        self.state = State::WaitPing;
+        self.can_in_use = false;
+        self.crc_ok = true;
+        // Nothing can be sent while the CB is silent, so these pile up and
+        // would all go out in one frame. The new dump asks for the registers
+        // again, recovery sends missing pairings again, and the dump queues
+        // its own JZ18 replies.
+        self.write_queue.retain(|(record, msg_id)| {
+            msg_id.is_some()
+                || match record.reg.get() {
+                    0x07 | 0x12 => false,
+                    // Unit-addressed flushes answer clients' reads.
+                    0x02 | 0x06 => record.unit_id != UnitId::ZERO,
+                    _ => true,
+                }
+        });
     }
 
     /// Consume the `msg_id`s of writes drained by the last `steady_tx`; the
@@ -178,7 +217,10 @@ impl Session {
                 // pre-resync write onto the re-dumped CB.
                 self.nack_resend = NackResend::Idle;
                 self.last_set_can = None;
+                self.dump_records.clear();
             }
+            // The runner handles this, it needs the clock.
+            EngineCmd::RedoHandshake => {}
             EngineCmd::Shutdown => {
                 self.shutdown = true;
             }
@@ -355,6 +397,7 @@ impl Session {
                             .push((build_jz18(record.unit_type, record.unit_id), None));
                     }
                 }
+                self.dump_records.extend_from_slice(&records);
                 // Early getCAN before dump TX (dirty-reset response): ack it and
                 // keep RequestDump until the 08 flush dump is sent.
                 if !self.dump_sent {
@@ -383,6 +426,7 @@ impl Session {
                     } else {
                         Some(can_records)
                     },
+                    dump_records: std::mem::take(&mut self.dump_records),
                 });
                 // Reads whose flush rode a previous setCAN resolve against the
                 // dump-merged bank (the early-getCAN path above returned before
@@ -696,6 +740,7 @@ mod tests {
         let Some(EngineEvent::Snapshot {
             bank,
             can_records: Some(recs),
+            ..
         }) = ev
             .into_iter()
             .find(|e| matches!(e, EngineEvent::Snapshot { .. }))
@@ -777,6 +822,7 @@ mod tests {
         let Some(EngineEvent::Snapshot {
             bank,
             can_records: Some(recs),
+            ..
         }) = ev
             .into_iter()
             .find(|e| matches!(e, EngineEvent::Snapshot { .. }))
@@ -1799,5 +1845,195 @@ mod tests {
             "non-getCAN in steady must warn: {ev:?}"
         );
         assert_eq!(s.on_ping().unwrap(), ACK_CAN);
+    }
+
+    fn snapshot_dump_records(events: Vec<EngineEvent>) -> (RegisterBank, Vec<CanRecord>) {
+        events
+            .into_iter()
+            .find_map(|e| match e {
+                EngineEvent::Snapshot {
+                    bank, dump_records, ..
+                } => Some((bank, dump_records)),
+                _ => None,
+            })
+            .expect("Snapshot")
+    }
+
+    fn zone_record() -> CanRecord {
+        CanRecord {
+            unit_type: UnitType::AIRCON,
+            dest: Dest::Tablet,
+            unit_id: UnitId::try_new(0x0_11111).unwrap(),
+            reg: RegId::new(0x03),
+            data: [0x01, 0xe4, 0x01, 0x2c, 0x14, 0x05, 0x00],
+        }
+    }
+
+    #[test]
+    fn snapshot_dump_records_leave_out_old_bank_values() {
+        let mut s = Session::new();
+        advance_to_dump(&mut s);
+        assert_eq!(s.on_ping().unwrap(), DUMP_SET_CAN);
+        let ev = s.on_frame(&get_can_payload(&[sample_record(), zone_record()]));
+        let (_, fresh) = snapshot_dump_records(ev);
+        assert_eq!(
+            fresh,
+            vec![live_unit_reg06(), sample_record(), zone_record()],
+            "the reset reply counts as part of the dump"
+        );
+        assert_eq!(s.on_ping().unwrap(), ACK_CAN);
+
+        // A second resync partway through drops what the first one got.
+        s.apply_cmd(EngineCmd::ResyncMailbox);
+        assert_eq!(s.on_ping().unwrap(), DIRTY_RESET_SET_CAN);
+        let _ = s.on_frame(&get_can_payload(&[zone_record()]));
+        s.apply_cmd(EngineCmd::ResyncMailbox);
+        assert_eq!(s.on_ping().unwrap(), DIRTY_RESET_SET_CAN);
+        let _ = s.on_frame(&get_can_payload(&[live_unit_reg06()]));
+        assert_eq!(s.on_ping().unwrap(), ACK_CAN);
+        assert_eq!(s.on_ping().unwrap(), DUMP_SET_CAN);
+        let ev = s.on_frame(&get_can_payload(&[sample_record()]));
+        let (bank, fresh) = snapshot_dump_records(ev);
+        assert_eq!(fresh, vec![live_unit_reg06(), sample_record()]);
+        assert!(
+            bank.get_zone(
+                UnitType::AIRCON,
+                zone_record().unit_id,
+                RegId::new(0x03),
+                0x01
+            )
+            .is_some(),
+            "the bank still holds the zone from before the resync"
+        );
+    }
+
+    #[test]
+    fn redo_handshake_drops_the_old_conversation() {
+        let mut s = Session::new();
+        advance_to_steady(&mut s, &[sample_record()]);
+        settle_steady(&mut s);
+        let rec = control_box_write([0x42; 7]);
+        s.apply_cmd(EngineCmd::WriteRegisters(vec![(rec, None)]));
+        let _ = s.on_ping();
+        let _ = s.on_frame(b"getCAN 0"); // ack armed, resend pending
+        let _ = s.on_frame(b"CAN2 in use");
+        s.on_crc_failure(true);
+        assert!(s.can_in_use && s.ack_armed && !s.crc_ok);
+
+        s.redo_handshake();
+        assert!(!s.is_unstarted() && !s.is_synced());
+        assert!(!s.can_in_use && !s.ack_armed && s.crc_ok);
+        assert!(!s.dump_sent && !s.dirty_reset_sent && !s.dump_needs_resend);
+        assert_eq!(s.reset_nacks, 0);
+        assert_eq!(s.nack_resend, NackResend::Idle);
+        assert!(s.last_set_can.is_none());
+        assert!(
+            s.bank
+                .get(UnitType::AIRCON, sample_record().unit_id, RegId::new(0x05))
+                .is_some(),
+            "the bank stays"
+        );
+
+        advance_to_steady(&mut s, &[sample_record()]);
+        settle_steady(&mut s);
+    }
+
+    #[test]
+    fn redo_handshake_drops_unsent_recovery_writes_and_register_requests() {
+        let mut s = Session::new();
+        advance_to_steady(&mut s, &[sample_record()]);
+        settle_steady(&mut s);
+
+        let record = |unit_type, unit_id, reg| CanRecord {
+            unit_type,
+            dest: Dest::ControlBox,
+            unit_id,
+            reg: RegId::new(reg),
+            data: [0; 7],
+        };
+        let unit = sample_record().unit_id;
+        let e08 = UnitType::new(0x08);
+        // What recovery and the old conversation leave behind.
+        let pairing = record(UnitType::AIRCON, unit, 0x12);
+        let reset = record(UnitType::AIRCON, UnitId::ZERO, 0x06);
+        let dump = record(e08, UnitId::ZERO, 0x06);
+        let token = record(e08, UnitId::ZERO, 0x02);
+        let jz18 = build_jz18(UnitType::AIRCON, unit);
+        // What has to stay.
+        let client = record(UnitType::AIRCON, unit, 0x12);
+        let client_request = record(UnitType::AIRCON, UnitId::ZERO, 0x06);
+        let flush = record(UnitType::AIRCON, unit, 0x06);
+        let power_off = record(UnitType::AIRCON, unit, 0x05);
+        s.apply_cmd(EngineCmd::WriteRegisters(vec![
+            (pairing, None),
+            (reset, None),
+            (dump, None),
+            (token, None),
+            (jz18, None),
+            (client.clone(), Some("a".into())),
+            (client_request.clone(), Some("b".into())),
+            (flush.clone(), None),
+            (power_off.clone(), None),
+        ]));
+        s.redo_handshake();
+
+        let kept: Vec<&CanRecord> = s.write_queue.iter().map(|(record, _)| record).collect();
+        assert_eq!(kept, [&client, &client_request, &flush, &power_off]);
+    }
+
+    #[test]
+    fn redo_handshake_keeps_queued_writes_and_pending_reads() {
+        let mut s = Session::new();
+        advance_to_steady(&mut s, &[sample_record()]);
+        settle_steady(&mut s);
+
+        let a = control_box_write([0x11; 7]);
+        let b = control_box_write([0x22; 7]);
+        let c = control_box_write([0x33; 7]);
+        let target = live_unit_reg06();
+        let mut power_off = control_box_write([0; 7]);
+        power_off.reg = RegId::new(0x05);
+        s.apply_cmd(EngineCmd::WriteRegisters(vec![
+            (a.clone(), Some("a".into())),
+            (b.clone(), Some("b".into())),
+            (power_off.clone(), None),
+        ]));
+        s.apply_cmd(EngineCmd::ReadRegister {
+            unit_type: target.unit_type,
+            unit_id: target.unit_id,
+            reg: RegId::new(0x05),
+            zone: None,
+        });
+        s.redo_handshake();
+
+        // A write made during the redo queues behind the others.
+        assert_eq!(s.on_ping().unwrap(), GET_SYSTEM_DATA);
+        s.apply_cmd(EngineCmd::WriteRegisters(vec![(
+            c.clone(),
+            Some("c".into()),
+        )]));
+        let _ = s.on_frame(b"CAN2 in use");
+        assert_eq!(s.on_ping().unwrap(), DIRTY_RESET_SET_CAN);
+        let _ = s.on_frame(&get_can_payload(&[live_unit_reg06()]));
+        assert_eq!(s.on_ping().unwrap(), ACK_CAN);
+        assert_eq!(s.on_ping().unwrap(), DUMP_SET_CAN);
+        let ev = s.on_frame(&get_can_payload(&[sample_record()]));
+        assert!(matches!(ev.as_slice(), [EngineEvent::Snapshot { .. }]));
+        assert!(s.take_write_flushed().is_empty(), "nothing sent yet");
+        assert_eq!(s.on_ping().unwrap(), ACK_CAN);
+
+        let flush = read_flush(target.unit_type, target.unit_id);
+        let jz18 = build_jz18(UnitType::AIRCON, target.unit_id);
+        assert_eq!(
+            s.on_ping().unwrap(),
+            build_set_can(&[a, b, power_off, flush, c, jz18])
+        );
+        assert_eq!(s.take_write_flushed(), ["a", "b", "c"]);
+        let ev = s.on_frame(&get_can_payload(&[sample_record()]));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, EngineEvent::RegisterRead { data: Some(_), .. }))
+        );
+        assert!(s.pending_reads.is_empty() && s.write_queue.is_empty());
     }
 }

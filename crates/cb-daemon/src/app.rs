@@ -572,7 +572,9 @@ async fn fanout_events(
 ) {
     while let Some(ev) = ev_rx.recv().await {
         match &ev {
-            EngineEvent::Snapshot { bank, can_records } => {
+            EngineEvent::Snapshot {
+                bank, can_records, ..
+            } => {
                 info!(
                     records = can_records.as_ref().map_or(0, Vec::len),
                     "engine dump snapshot held"
