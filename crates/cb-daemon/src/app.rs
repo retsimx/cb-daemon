@@ -698,7 +698,7 @@ async fn fanout_events(
                 if !records.is_empty() {
                     let current = snapshot_tx.borrow().clone();
                     if let Some(held) = current {
-                        let mut bank = held.bank.clone();
+                        let mut bank = held.bank;
                         for record in records {
                             bank.apply(record);
                         }

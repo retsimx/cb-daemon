@@ -482,8 +482,10 @@ impl PendingReads {
     fn resolve(&mut self, key: ReadKey) -> Vec<String> {
         self.deadlines
             .remove(&key)
-            .map(|entries| entries.into_iter().map(|(msg_id, _)| msg_id).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|(msg_id, _)| msg_id)
+            .collect()
     }
 
     /// Remove and return every `(key, msg_id)` whose deadline has passed.

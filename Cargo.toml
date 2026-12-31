@@ -22,13 +22,15 @@ unsafe_code = "forbid"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 rust_2018_idioms = { level = "deny", priority = -1 }
+# Some older toolchains don't know every clippy lint allowed below.
+unknown_lints = "allow"
 
 [workspace.lints.clippy]
-correctness = "deny"
-suspicious = "deny"
-complexity = "deny"
-perf = "deny"
-style = "deny"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 unwrap_used = "deny"
@@ -37,3 +39,7 @@ todo = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+# Style only, and both go against how this repo is written: `async fn` in trait
+# impls that don't need to await, and `assert!(x.is_empty())` in tests.
+unused_async_trait_impl = "allow"
+assert_is_empty = "allow"
